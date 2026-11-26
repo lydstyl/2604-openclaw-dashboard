@@ -1391,7 +1391,7 @@ app.get('/api/llm-tasks-per-hour', (req, res) => {
     // Max pour l'échelle des jauges : UNIQUEMENT les 3 agents qui ont une carte PC
     // (marie=luna, louis=ron, gabriel=harry) — sinon un agent sans carte (ex. serveur
     // hermione, 1 tâche de 1,4 min → 43 tâches/h) fausse l'échelle relative.
-    const CARD_AGENTS = new Set(['luna', 'harry', 'ron']);
+    const CARD_AGENTS = new Set(['luna', 'harry', 'ron', 'dobby']);
     const byAgent = {};
     let maxTph = 0;
     Object.keys(h.pcs).forEach((agent) => {

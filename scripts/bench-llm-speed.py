@@ -35,6 +35,7 @@ NODES = {
     "gabriel": {"label": "PC Gabriel", "node_name": "Harry", "ip": "192.168.3.224"},
     "louis":   {"label": "PC Louis",   "node_name": "Ron",   "ip": "192.168.3.206"},
     "marie":   {"label": "PC Marie",   "node_name": "Luna",  "ip": "192.168.3.57"},
+    "boncoin": {"label": "PC SkillORP","node_name": "Dobby", "ip": "192.168.3.249"},
 }
 PORT = 8080
 MAX_TOKENS = 256

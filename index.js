@@ -1333,7 +1333,11 @@ const ENGINE_SSH = {
   boncoin: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 gab@192.168.3.249',
 };
 
-const ENGINE_SSH_PS = "ps -eo args --no-headers 2>/dev/null | grep -Ei 'ninfer|llama-server|serve/server.py|strata|basalt' | grep -v grep | head -3";
+// ⚠️ Même piège que ci-dessus : cette commande est passée en argument via SSH, donc le
+// motif `grep -E` apparaît dans la ligne de commande du `bash -c` distant et `grep`
+// remonte le shell lui-même (faux « moteur détecté », moteur/modèle inventés). Classes
+// [x] dans chaque alternative : regex équivalente, texte littéral non auto-matchant.
+const ENGINE_SSH_PS = "ps -eo args --no-headers 2>/dev/null | grep -Ei 'ninf[e]r|llama-serve[r]|serve/serve[r].py|strat[a]|basa[l]t' | grep -v grep | head -3";
 // Windows : liste les moteurs connus avec leur ligne de commande (une par ligne).
 // `Where-Object Name -match` filtre sur le NOM, donc les chemins de config
 // (« basalt-run ») ne créent pas de bruit. Deux précautions apprises sur .224 :
@@ -2679,7 +2683,12 @@ async function gtdFetch(urlPath, options) {
 // Le nom du process dépend du MOTEUR (ninfer-serve, llama-server, python serve/server.py) :
 // une vérification qui ne regarde que `llama-server` déclare « échec » un NInfer qui démarre.
 // On décide donc sur /health (200 = prêt) ET sur la présence d'un des process connus.
-const REMOTE_ALIVE_FN = 'alive() { pgrep -x ninfer-serve >/dev/null 2>&1 || pgrep -x llama-server >/dev/null 2>&1 || pgrep -f serve/server.py >/dev/null 2>&1; }; ';
+// ⚠️ Le motif de `pgrep -f` est envoyé en ARGUMENT de `bash -c` par SSH : il apparaît
+// donc dans la ligne de commande du shell qui exécute le test → `pgrep -f serve/server.py`
+// se matche LUI-MÊME et `alive()` répond toujours vrai (kill jamais confirmé, start qui
+// annonce « chargement » sur un PC où rien ne tourne). D'où les classes [x] : le motif
+// reste une regex valide mais son texte littéral ne se matche plus.
+const REMOTE_ALIVE_FN = 'alive() { pgrep -x ninfer-serve >/dev/null 2>&1 || pgrep -x llama-server >/dev/null 2>&1 || pgrep -f \'serve/serve[r].py\' >/dev/null 2>&1; }; ';
 const REMOTE_HEALTH = 'c=$(curl -s -m2 -o /dev/null -w %{http_code} http://127.0.0.1:8080/health 2>/dev/null); ';
 
 // Retourne READY | LOADING | DOWN (runRemoteCheck, ci-dessous).

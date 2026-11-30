@@ -20,7 +20,8 @@ const { renderPage } = require('./lib/page');
 const { getPlugEntity, getPlugPowerEntity, smoothedPower } = require('./lib/plugs');
 const { occSlotsStats, occPickModelName, occDetectEngine, occPickSlotCount, modelBasename,
         occPickQuant, occDetectEngineFromCmdline, occIsLoading, occParseProc, occCardState,
-        occKvFromText, occKvFromGeneric, occKvLabel, occKvDraftLabel, occKvPick } = require('./lib/occ');
+        occKvFromText, occKvFromGeneric, occKvLabel, occKvDraftLabel, occKvPick,
+        occBasaltConfigFields, occBasaltApply, occSplitProcOutput } = require('./lib/occ');
 const REMOTE = require('./lib/remote');
 const { mergeCardLlm } = require('./lib/pc-llm');
 const { activeTasksOnPc, taskSummary } = require('./lib/pc-tasks');
@@ -1338,35 +1339,75 @@ const ENGINE_SSH = {
 // remonte le shell lui-même (faux « moteur détecté », moteur/modèle inventés). Classes
 // [x] dans chaque alternative : regex équivalente, texte littéral non auto-matchant.
 const ENGINE_SSH_PS = "ps -eo args --no-headers 2>/dev/null | grep -Ei 'ninf[e]r|llama-serve[r]|serve/serve[r].py|strat[a]|basa[l]t' | grep -v grep | head -3";
-// Windows : liste les moteurs connus avec leur ligne de commande (une par ligne).
-// `Where-Object Name -match` filtre sur le NOM, donc les chemins de config
-// (« basalt-run ») ne créent pas de bruit. Deux précautions apprises sur .224 :
-//  - PowerShell passe en `-EncodedCommand` (UTF-16LE base64) : aucun guillemet à
-//    imbriquer dans ssh/cmd, plus de casse possible ;
-//  - Win32_Process.CommandLine peut être VIDE (process élevé, ou pendant un long
-//    chargement) : pour strata.exe, on relit alors son fichier de lancement
-//    strata-<pack>.json (le .log le plus récent) et on reconstruit la même ligne
-//    de commande. Lecture seule, aucun lancement.
-const WIN_PROC_PS_SCRIPT = [
-  "$ProgressPreference='SilentlyContinue'",
-  "$procs = Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'basalt|strata|llama|ninfer' }",
-  "foreach ($p in $procs) { $p.ProcessId.ToString() + ' ' + $p.Name + ' ' + $p.CommandLine }",
-  "$srv = $procs | Where-Object { $_.Name -eq 'strata.exe' } | Select-Object -First 1",
-  "if ($srv -and -not $srv.CommandLine) {",
-  "  $cand = Get-ChildItem 'C:\\llm\\strata\\strata-*.json' -ErrorAction SilentlyContinue |",
-  "    ForEach-Object { $log = [IO.Path]::ChangeExtension($_.FullName, '.log'); if (Test-Path $log) { [pscustomobject]@{ J = $_.FullName; T = (Get-Item $log).LastWriteTime } } } |",
-  "    Sort-Object T -Descending | Select-Object -First 1",
-  "  if ($cand) {",
-  "    $j = Get-Content $cand.J -Raw | ConvertFrom-Json",
-  "    $a = @()",
-  "    foreach ($x in $j.args) { if ($x -match '\\s') { $a += ('\"' + $x + '\"') } else { $a += $x } }",
-  "    ([string]$j.exe) + ' --serve ' + ($a -join ' ') + ' --port ' + [string]$j.port",
-  "  }",
-  "}",
-].join('\n');
+// Windows : liste les moteurs connus avec leur ligne de commande (une par ligne)
+// puis, pour basalt.exe, le JSON de --config (préfixe BASALTCFG) — cf.
+// lib/remote.js windowsProcScript(). PowerShell est appelé en `-EncodedCommand`
+// (UTF-16LE base64) : aucun guillemet à imbriquer dans ssh/cmd, plus de casse.
 const WIN_PROC_PS = 'powershell -NoProfile -EncodedCommand '
-  + Buffer.from(WIN_PROC_PS_SCRIPT, 'utf16le').toString('base64');
+  + Buffer.from(REMOTE.windowsProcScript(), 'utf16le').toString('base64');
 const PROC_PROBE_CMD = { gabriel: WIN_PROC_PS };
+
+// OS du .224 sans SSH bloquant : dernier resolveGabrielTarget() ou champ `os` du
+// collecteur (relevé toutes les 15 s). null = inconnu (PC éteint) → pas de sonde
+// de processus : un SSH vers le mauvais compte échouerait de toute façon.
+function gabrielOsHint() {
+  if (GABRIEL_SEL.target) {
+    // Détection périmée (changement d'OS au reboot) : on la rafraîchit EN TÂCHE DE
+    // FOND, jamais en bloquant la boucle d'événements (2 comptes × 9 s de timeout).
+    if ((Date.now() - GABRIEL_SEL.ts) > 60000) refreshGabrielTargetAsync();
+    return GABRIEL_SEL.target.os;
+  }
+  const d = pcCache.gabriel;
+  if (d && (d.os === 'windows' || d.os === 'linux')) {
+    refreshGabrielTargetAsync();   // confirme le compte réellement joignable
+    return d.os;
+  }
+  refreshGabrielTargetAsync();
+  return null;
+}
+
+// Même logique que resolveGabrielTarget(), mais ASYNCHRONE : la sonde de processus
+// (appelée toutes les 45 s par la carte) ne doit jamais geler la page. Met à jour
+// GABRIEL_SEL, que l'hint et les boutons réutilisent ensuite.
+let gabrielOsBusy = false;
+function refreshGabrielTargetAsync() {
+  if (gabrielOsBusy) return;
+  gabrielOsBusy = true;
+  const step = (i) => {
+    if (i >= REMOTE.GABRIEL_TARGETS.length) {
+      GABRIEL_SEL.ts = Date.now();
+      gabrielOsBusy = false;
+      return;
+    }
+    const t = REMOTE.GABRIEL_TARGETS[i];
+    require('child_process').exec(REMOTE.sshTarget(t.user) + ' "echo ' + REMOTE.OS_MARKER + '"',
+      { timeout: 9000 }, (err, stdout) => {
+        if (!err && String(stdout || '').indexOf(REMOTE.OS_MARKER) !== -1) {
+          GABRIEL_SEL.target = Object.assign({ ssh: REMOTE.sshTarget(t.user) }, t);
+          GABRIEL_SEL.ts = Date.now();
+          gabrielOsBusy = false;
+          return;
+        }
+        step(i + 1);
+      });
+  };
+  step(0);
+}
+
+// Compte SSH + commande de sonde de processus d'un nœud, selon SON OS. Sous Pop OS
+// le compte est `gab` et la sonde est POSIX (l'ancien code visait toujours
+// Gabriel@ powershell et ne voyait donc jamais un Basalt lancé sous Linux).
+function occProcProbeTarget(nodeId) {
+  if (nodeId === 'gabriel') {
+    const os = gabrielOsHint();
+    if (os === 'windows') return { ssh: REMOTE.sshTarget('Gabriel'), cmd: WIN_PROC_PS, timeout: 20000 };
+    if (os === 'linux') return { ssh: REMOTE.sshTarget('gab'), cmd: REMOTE.linuxProcScript(), timeout: 12000 };
+    return null;
+  }
+  const ssh = ENGINE_SSH[nodeId];
+  if (!ssh) return null;
+  return { ssh: ssh, cmd: PROC_PROBE_CMD[nodeId] || (ENGINE_SSH_PS + ' || true'), timeout: 12000 };
+}
 
 // Citation POSIX d'une commande distante (les guillemets simples internes du
 // PowerShell ne doivent pas être interprétés par le shell local).
@@ -1385,9 +1426,53 @@ function occShellQuote(s) {
 const OCC_PROC_TTL_MS = 45000;      // un `ps` SSH par nœud au plus toutes les 45 s
 const OCC_PROC_FRESH_MS = 180000;   // au-delà, le relevé de processus n'est plus une preuve
 const occSshBusy = {};
+
+// Analyse d'une sortie de sonde de processus (pure) : lignes `ps`/CIM + blocs
+// BASALTCFG. Basalt ne met ni pack ni kv dans sa cmdline, la config les porte.
+function occParseProcOutput(stdout) {
+  const split = occSplitProcOutput(stdout);
+  let parsed = occParseProc(split.procText, null);
+  if (parsed && parsed.engine === 'basalt' && split.configs.length) {
+    for (let i = 0; i < split.configs.length; i += 1) {
+      const cfg = occBasaltConfigFields(split.configs[i]);
+      if (cfg) { parsed = occBasaltApply(parsed, cfg); break; }
+    }
+  }
+  return parsed;
+}
+
+// Mémorise (ou efface) le relevé d'un nœud.
+function occStoreProc(nodeId, parsed) {
+  const ts = Date.now();
+  if (parsed) {
+    OCC.procs[nodeId] = { data: parsed, ts: ts };
+    if (parsed.engine) { OCC.engines[nodeId] = { engine: parsed.engine, src: 'process', ts: ts }; }
+  } else {
+    delete OCC.procs[nodeId];
+  }
+  OCC.procTs[nodeId] = ts;
+  occSaveCacheSoon();
+}
+
+// Sonde de processus IMMÉDIATE (Promise) : sert aux boutons, qui ont besoin d'une
+// preuve fraîche maintenant et non d'un cache de 45 s.
+function probeProcNow(nodeId) {
+  return new Promise((resolve) => {
+    const tgt = occProcProbeTarget(nodeId);
+    if (!tgt) return resolve(null);
+    require('child_process').exec(tgt.ssh + ' ' + occShellQuote(tgt.cmd), { timeout: tgt.timeout }, (err, stdout) => {
+      if (err) return resolve(null);          // SSH muet ≠ « aucun moteur »
+      const parsed = occParseProcOutput(stdout);
+      occStoreProc(nodeId, parsed);
+      resolve(parsed);
+    });
+  });
+}
+
 function occProbeProcAsync(nodeId) {
-  const ssh = ENGINE_SSH[nodeId];
-  if (!ssh || occSshBusy[nodeId]) return;
+  if (occSshBusy[nodeId]) return;
+  const tgt = occProcProbeTarget(nodeId);
+  if (!tgt) return;
   const now = Date.now();
   if (OCC.procTs[nodeId] && (now - OCC.procTs[nodeId]) < OCC_PROC_TTL_MS) return;
   occSshBusy[nodeId] = true;
@@ -1395,11 +1480,9 @@ function occProbeProcAsync(nodeId) {
   // `|| true` (POSIX) : sans ça, `grep` sans résultat sort en 1 et on confondrait
   // « aucun serveur » (info utile) avec « SSH injoignable » (pas d'info).
   // Windows n'a pas de `||` : sa commande PowerShell renvoie déjà 0 sans résultat.
-  const remoteCmd = PROC_PROBE_CMD[nodeId] || (ENGINE_SSH_PS + ' || true');
   // Windows : PowerShell à froid + machine à 100 % de CPU = ~9-15 s. Un timeout
   // trop court (12 s) faisait échouer la sonde et la carte retombait « arrêté ».
-  const probeTimeout = PROC_PROBE_CMD[nodeId] ? 20000 : 12000;
-  require('child_process').exec(ssh + ' ' + occShellQuote(remoteCmd), { timeout: probeTimeout }, (err, stdout) => {
+  require('child_process').exec(tgt.ssh + ' ' + occShellQuote(tgt.cmd), { timeout: tgt.timeout }, (err, stdout) => {
     occSshBusy[nodeId] = false;
     if (err) {
       // Machine muette / SSH lent : on garde le dernier relevé (il vieillit) mais
@@ -1407,18 +1490,7 @@ function occProbeProcAsync(nodeId) {
       OCC.procTs[nodeId] = Date.now() - OCC_PROC_TTL_MS + 15000;
       return;
     }
-    const parsed = occParseProc(stdout, null);
-    if (parsed) {
-      const ts = Date.now();
-      OCC.procs[nodeId] = { data: parsed, ts: ts };
-      if (parsed.engine) { OCC.engines[nodeId] = { engine: parsed.engine, src: 'process', ts: ts }; }
-      occSaveCacheSoon();   // conserve aussi le relevé de processus (redémarrages)
-    } else {
-      // La machine répond et aucun serveur d'inférence ne tourne : c'est une
-      // information, pas une absence d'information.
-      delete OCC.procs[nodeId];
-      occSaveCacheSoon();
-    }
+    occStoreProc(nodeId, occParseProcOutput(stdout));
   });
 }
 
@@ -2387,6 +2459,202 @@ function sshLlmReady(ssh) {
   } catch (e) { return false; }
 }
 
+// ─── Basalt : pilotage + confirmation honnête ───────────────────────────────
+// Les boutons « Lancer/Arrêter Basalt » ne se contentent pas d'un code retour :
+//   · démarrage → on sonde /v1/models jusqu'à un 200 ET on lit /props pour être
+//     sûr que le moteur qui répond est Basalt (build_info « basalt x.y ») ;
+//   · arrêt → on sonde le PORT jusqu'à ce qu'il soit fermé (TCP), pas un log.
+// Un « OK » de script ne vaut jamais une preuve.
+// ⚠️ nginx devant dashboard.lan coupe une réponse muette à 60 s (proxy_read_timeout) :
+// la confirmation en ligne reste donc SOUS cette limite, et au-delà on répond
+// « en cours de démarrage » (la carte se rafraîchit toute seule toutes les 3 s).
+const BASALT_START_WAIT_MS = 40000;   // pack 2-3 Go sur nvme + init CUDA (SSH + PS ~5-10 s en plus, < 60 s nginx)
+const BASALT_STOP_WAIT_MS = 35000;    // stop-basalt.bat attend 6 s + libération VRAM
+
+// /props brut du .224 (null si muet) : porte build_info (moteur) et model_path.
+function probeProps224(timeoutMs) {
+  return new Promise((resolve) => {
+    httpGetJson(LLM224_HOST, LLM224_PORT, '/props', timeoutMs || 2000, (err, data) => {
+      if (err || !data || typeof data !== 'object' || Array.isArray(data)) return resolve(null);
+      resolve(data);
+    });
+  });
+}
+
+// Port réellement ouvert ? Connexion TCP nue : indépendante du HTTP, donc un
+// moteur qui charge (et ne répond pas encore) compte comme « port ouvert ».
+function tcpPortOpen(host, port, timeoutMs) {
+  return new Promise((resolve) => {
+    const net = require('net');
+    const sock = new net.Socket();
+    let done = false;
+    const fin = (v) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch (e) { /* déjà fermé */ }
+      resolve(v);
+    };
+    sock.setTimeout(timeoutMs || 1500);
+    sock.once('connect', () => fin(true));
+    sock.once('timeout', () => fin(false));
+    sock.once('error', () => fin(false));
+    try { sock.connect(port, host); } catch (e) { fin(false); }
+  });
+}
+
+// Moteur + modèle vus par /props (null si le serveur ne répond pas).
+async function basaltProbeEngine() {
+  const props = await probeProps224(2500);
+  if (!props) return null;
+  return {
+    props: props,
+    engine: occDetectEngine(props.build_info, null),
+    model: occPickModelName(props, null),
+    build_info: props.build_info || null,
+  };
+}
+
+// Attend /v1/models (200) puis confirme le moteur. Retourne le payload du bouton.
+// ⚠️ Course réelle : `start-basalt.bat` arrête Strata AVANT de démarrer Basalt.
+// Pendant ce temps le port répond encore avec l'ANCIEN moteur — ce n'est pas un
+// échec (on continue d'attendre) mais ce n'est pas non plus un succès. Seul un
+// moteur non-Basalt encore en place à la FIN du délai est une erreur.
+async function waitBasaltUp(maxMs) {
+  const deadline = Date.now() + (maxMs || BASALT_START_WAIT_MS);
+  let lastOther = null;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    const models = await occJson(LLM224_HOST, LLM224_PORT, '/v1/models');
+    if (models.ok) {
+      const seen = await basaltProbeEngine();
+      if (seen && seen.engine === 'basalt') {
+        return {
+          ok: true, state: 'running', engine: 'basalt', model: seen.model || null,
+          result: 'Basalt repond sur 192.168.3.224:8080' + (seen.model ? ' (' + seen.model + ')' : '') +
+            ' — port et modele confirmes' + (seen.build_info ? ' [' + seen.build_info + ']' : ''),
+        };
+      }
+      lastOther = seen ? (seen.engine || 'inconnu') : 'inconnu';
+      lastErr = null;
+    } else {
+      lastErr = models.error;
+    }
+    await sleepMs(3000);
+  }
+  // Délai écoulé : preuve fraîche par les processus (le pack peut mettre 1-3 min).
+  const proc = await probeProcNow('gabriel');
+  if (proc && proc.engine === 'basalt') {
+    return {
+      ok: true, state: 'starting', engine: 'basalt', model: proc.model || null,
+      result: 'Basalt demarre (processus vivant' + (proc.model ? ', pack ' + proc.model : '') +
+        '), modele en cours de chargement — l etat se rafraichit tout seul',
+    };
+  }
+  if (lastOther) {
+    return {
+      ok: false, state: 'running', engine: lastOther,
+      error: 'Le port 8080 repond encore avec ' + lastOther + ' (pas Basalt) — Basalt n a pas pris la main.',
+    };
+  }
+  return {
+    ok: false, state: 'unknown',
+    error: 'Basalt ne repond pas encore : port 8080 muet et aucun processus basalt sur 192.168.3.224' +
+      (lastErr ? ' (' + String(lastErr).slice(0, 100) + ')' : '') +
+      ' — verifier C:\\llm\\basalt-run\\basalt-console.log (Windows) ou /tmp/basalt-8080.log (Pop OS).',
+  };
+}
+
+// Attend la FERMETURE du port (preuve d'arrêt). maxMs borné : un moteur qui ne
+// meurt pas doit être signalé, jamais annoncé « arrêté ».
+async function waitBasaltDown(maxMs) {
+  const deadline = Date.now() + (maxMs || BASALT_STOP_WAIT_MS);
+  while (Date.now() < deadline) {
+    if (!(await tcpPortOpen(LLM224_HOST, LLM224_PORT, 1500))) {
+      return { ok: true, state: 'stopped', result: 'Basalt arrete — le port 8080 est ferme sur 192.168.3.224' };
+    }
+    await sleepMs(2500);
+  }
+  const seen = await basaltProbeEngine();
+  return {
+    ok: false, state: 'running', engine: seen ? (seen.engine || 'inconnu') : null,
+    error: 'Le port 8080 repond encore sur 192.168.3.224' +
+      (seen && seen.engine ? ' (moteur ' + seen.engine + ')' : '') + ' — arret NON confirme.',
+  };
+}
+
+// Lance Basalt sur le .224, selon l'OS réel (Windows : .bat détaché ; Pop OS :
+// setsid nohup du lanceur). Ne fait rien si Basalt sert déjà.
+async function startBasaltOnPc() {
+  const t = resolveGabrielTarget(true);
+  if (!t) {
+    return { ok: false, error: 'SSH injoignable sur 192.168.3.224 (ni Gabriel@ ni gab@) — PC eteint, ou sshd absent sur cet OS.' };
+  }
+  const pre = await basaltProbeEngine();
+  if (pre && pre.engine === 'basalt') {
+    return { ok: true, state: 'running', engine: 'basalt', model: pre.model || null,
+      result: 'Basalt deja en service sur :8080 — rien a relancer' };
+  }
+  if (t.os === 'windows') {
+    let out = '';
+    try {
+      out = runGabrielPs(REMOTE.windowsDetachedScript(REMOTE.WIN_BASALT_START), 30000);
+    } catch (e) {
+      return { ok: false, error: 'Demarrage Basalt Windows : ' + String(e.message || e).split('\n')[0].slice(0, 160) };
+    }
+    const launched = REMOTE.windowsDetachedResult('start-basalt.bat', out);
+    if (!launched.ok) return launched;
+  } else {
+    try {
+      spawnDetached(t.ssh + ' ' + occShellQuote(REMOTE.linuxBasaltStartCmd()));
+    } catch (e) {
+      return { ok: false, error: 'Demarrage Basalt Pop OS : ' + String(e.message || e).slice(0, 160) };
+    }
+  }
+  // Fenêtre de démarrage : la carte affiche « en cours » au lieu de « arrêté »
+  // tant que le port ne répond pas (le pack met 1-3 min à charger).
+  startLlama224Window(BASALT_START_WAIT_MS + 120000);
+  const up = await waitBasaltUp(BASALT_START_WAIT_MS);
+  if (up.state === 'running' && up.ok) clearLlama224Window();
+  return up;
+}
+
+// Arrête Basalt (et seulement Basalt) selon l'OS, puis vérifie que le port ferme.
+async function stopBasaltOnPc() {
+  const t = resolveGabrielTarget(true);
+  if (!t) {
+    return { ok: false, state: 'unknown', error: 'SSH injoignable sur 192.168.3.224 (ni Gabriel@ ni gab@) — arret NON confirme.' };
+  }
+  const before = await basaltProbeEngine();
+  if (t.os === 'windows') {
+    let out = '';
+    try {
+      out = runGabrielPs(REMOTE.windowsDetachedScript(REMOTE.WIN_BASALT_STOP), 30000);
+    } catch (e) {
+      return { ok: false, state: 'unknown', error: 'Arret Basalt Windows : ' + String(e.message || e).split('\n')[0].slice(0, 160) };
+    }
+    const launched = REMOTE.windowsDetachedResult('stop-basalt.bat', out);
+    if (!launched.ok) return launched;
+  } else {
+    try {
+      execSync(t.ssh + ' ' + occShellQuote(REMOTE.linuxBasaltStopCmd()), { timeout: 30000 });
+    } catch (e) {
+      // Le script d'arrêt peut sortir en 1 (pkill sans process) : la preuve reste
+      // la sonde de port, juste après.
+    }
+  }
+  clearLlama224Window();
+  const down = await waitBasaltDown(BASALT_STOP_WAIT_MS);
+  if (down.ok) {
+    delete OCC.procs.gabriel;
+    OCC.procTs.gabriel = 0;
+    OCC.cacheTs = 0;   // la carte doit relire tout de suite, pas dans 1 s
+  }
+  if (down.ok && before && before.engine && before.engine !== 'basalt') {
+    down.result += ' (le moteur qui servait etait ' + before.engine + ')';
+  }
+  return down;
+}
+
 async function runBootJob(pc) {
   const job = bootJobs[pc];
   const t = BOOT_TARGETS[pc];
@@ -2905,6 +3173,15 @@ app.post('/api/pc-action', async (req, res) => {
       return res.json({ ok: true, state: kill.state, result: 'Récap → GTD « ' + newTask.name + ' » (' + newTask.id + ') — LLM arrêté' });
     }
     
+    if (action === 'start_basalt' || action === 'stop_basalt') {
+      // Boutons dédiés Basalt : uniquement sur le .224 (seule machine où Basalt
+      // est installé). L'OS est détecté à chaque clic (dual-boot, même IP).
+      if (pc !== 'gabriel') {
+        return res.status(400).json({ ok: false, error: 'Basalt n est installe que sur le PC Gabriel (.224)' });
+      }
+      return res.json(action === 'start_basalt' ? await startBasaltOnPc() : await stopBasaltOnPc());
+    }
+
     if (action === 'start_llm') {
       if (pc === 'gabriel') {
         // Dual-boot : compte + commandes selon l'OS réel (Gabriel@/Windows,

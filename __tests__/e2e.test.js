@@ -122,6 +122,16 @@ describe('e2e — routes API locales', () => {
 // présente dans le payload MÊME quand la sonde réseau ne répond pas — au pire à
 // « ? », jamais absente ni inventée. Couvre la régression « carte = arrêté alors
 // que le serveur tourne » et l'ajout poids + cache KV.
+describe('e2e — boutons Basalt sur la carte .224', () => {
+  it('la page servie expose Lancer/Arrêter Basalt (dual-boot Windows + Pop OS)', async () => {
+    const html = await (await fetch(`${BASE}/`)).text();
+    expect(html).toContain('Lancer Basalt');
+    expect(html).toContain('Arrêter Basalt');
+    expect(html).toContain("pcAction('gabriel','start_basalt')");
+    expect(html).toContain("pcAction('gabriel','stop_basalt')");
+  });
+});
+
 describe('e2e — cartes PC : vérité LLM fusionnée', () => {
   for (const name of ['pc-marie', 'pc-louis', 'pc-boncoin', 'pc-gabriel']) {
     it(`GET /api/${name} → champs llm_quant + llm_kv toujours présents`, async () => {

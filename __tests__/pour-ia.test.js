@@ -8,7 +8,7 @@ import {
 
 describe('constantes', () => {
   it('agents locaux + API', () => {
-    expect(POUR_IA_AGENTS).toEqual(['luna', 'harry', 'ron', 'dobby', 'dsh']);
+    expect(POUR_IA_AGENTS).toEqual(['luna', 'harry', 'ron', 'dobby', 'dsh', 'pi']);
     expect(POUR_IA_API_AGENTS).toEqual(['hermione']);
   });
 });
@@ -26,6 +26,15 @@ describe('normalizePourIAAgent', () => {
   });
   it('agent API (hermione) → api: true', () => {
     expect(normalizePourIAAgent({ key: 'hermione' }).api).toBe(true);
+  });
+  it('pi (harnais local) → api: false', () => {
+    expect(normalizePourIAAgent({ key: 'pi' }).api).toBe(false);
+    expect(normalizePourIAAgent({ key: 'pi' }).disp).toBe('Pi');
+  });
+  it('le champ kind du JSON fait foi sur les listes', () => {
+    // agent inconnu du JS mais déclaré local dans le registre → pas de badge API
+    expect(normalizePourIAAgent({ key: 'zzz', kind: 'local' }).api).toBe(false);
+    expect(normalizePourIAAgent({ key: 'luna', kind: 'api' }).api).toBe(true);
   });
   it('sans key → null', () => {
     expect(normalizePourIAAgent({})).toBeNull();

@@ -18,7 +18,12 @@ const { parseParisNaive, hhmmNaive,
 const { currentEnergyPrice: currentEnergyPriceFrom, parseSolarValue } = require('./lib/energy');
 const { renderPage } = require('./lib/page');
 const { getPlugEntity, getPlugPowerEntity, smoothedPower } = require('./lib/plugs');
-const { occSlotsStats } = require('./lib/occ');
+const { occSlotsStats, occPickModelName, occDetectEngine, occPickSlotCount, modelBasename,
+        occPickQuant, occDetectEngineFromCmdline, occIsLoading, occParseProc, occCardState,
+        occKvFromText, occKvFromGeneric, occKvLabel, occKvDraftLabel, occKvPick } = require('./lib/occ');
+const REMOTE = require('./lib/remote');
+const { mergeCardLlm } = require('./lib/pc-llm');
+const { activeTasksOnPc, taskSummary } = require('./lib/pc-tasks');
 
 
 const app  = express();
@@ -443,7 +448,7 @@ function saveLinks(links) {
 
 // ─── GTD Pour IA (file écrite par le cron pour-ia-dispatch, profil ron) ───
 const POUR_IA_FILE = process.env.POUR_IA_FILE || path.join(DATA_DIR, 'pour-ia.json');
-const POUR_IA_LOCK_DIR = '/host/home/lydstyl/.hermes/state/pour-ia';
+const POUR_IA_LOCK_DIR = process.env.POUR_IA_LOCK_DIR || '/host/home/lydstyl/.hermes/state/pour-ia';
 
 // Normalise une entrée `agents[]` du JSON (champs tous optionnels → jamais de crash)
 
@@ -455,7 +460,12 @@ const POUR_IA_LOCK_DIR = '/host/home/lydstyl/.hermes/state/pour-ia';
 function hostPidAlive(pid) {
   const n = Number(pid);
   if (!n || !Number.isFinite(n)) return false;
-  try { return fs.existsSync('/host/proc/' + n); } catch (e) { return false; }
+  try {
+    // Conteneur : la vue hôte est montée en /host (namespace PID différent).
+    if (fs.existsSync('/host/proc')) return fs.existsSync('/host/proc/' + n);
+  } catch (e) { /* fallback ci-dessous */ }
+  // Lancé directement sur l'hôte (dev, tests) : /host absent, PID déjà host.
+  try { return process.kill(n, 0) && true; } catch (e) { return e && e.code === 'EPERM'; }
 }
 
 // Host LLM de chaque agent (même mapping que pour-ia-dispatch.py AGENTS). Un agent
@@ -714,11 +724,20 @@ async function fetchPcHealth(name, host, port) {
             req.destroy();
             try {
               const data = JSON.parse(m[1]);
+              // Le collecteur répond TOUJOURS un événement SSE, y compris quand sa
+              // collecte a échoué : {"error":"ssh: ... No route to host"}. Ce n'est
+              // PAS un relevé frais — le prendre pour tel affichait des métriques
+              // mortes comme live (_stale=false, _age_s=1) et écrasait le dernier
+              // relevé valide. On le traite comme un échec : le cache garde le
+              // dernier relevé réussi et pcPayload() le marque figé.
+              if (data && data.error && data.cpu === undefined) {
+                throw new Error(String(data.error).slice(0, 120));
+              }
               pcCache[name] = data;
               pcCache[name + 'Ok'] = true;
               pcCacheTs[name] = Date.now();
               resolve(data);
-            } catch (e) { reject(new Error('JSON parse error')); }
+            } catch (e) { reject(new Error(e.message || 'JSON parse error')); }
           }
         });
         res.on('error', (e) => { clearTimeout(timeout); reject(e); });
@@ -772,22 +791,68 @@ function loadWatchdogState() {
 
 // "2026-10-27T13:23:00" -> "13:23" (les chiffres de la chaine, independamment du fuseau)
 
-// null si PC non gere par le watchdog, actif ou eteint. Sinon :
+// ─── Tâche en cours sur un PC : PREUVE, pas prévision ────────────────────────
+// Le compte à rebours du watchdog est une prévision d'INACTIVITÉ calculée au tick
+// du cron (15 min). Entre deux ticks, une tâche peut démarrer : afficher
+// « Extinction dans X min » sur un PC qui travaille n'a aucun sens (et ferait
+// croire à une coupure imminente). On lit donc les preuves temps réel ici.
+function readPourIALocks() {
+  const out = [];
+  let files = [];
+  try { files = fs.readdirSync(POUR_IA_LOCK_DIR); } catch (e) { return out; }
+  for (const f of files) {
+    if (!f.endsWith('.lock')) continue;          // .paused / .cooldown ne sont pas des tâches
+    try {
+      const l = JSON.parse(fs.readFileSync(path.join(POUR_IA_LOCK_DIR, f), 'utf8'));
+      out.push({ agent: f.replace(/\.lock$/, ''), task: l.task_name || '',
+                 started_at: l.started_at || null, alive: hostPidAlive(l.pid) });
+    } catch (e) { /* lock illisible : ignorée */ }
+  }
+  return out;
+}
+
+// Slots LLM occupés à l'instant (collecteur métriques, fraîcheur 15 s).
+// Relevé absent ou périmé -> false : on n'invente jamais une tâche.
+function pcLlmBusyNow(name) {
+  const d = pcCache[name];
+  if (!d || pcCache[name + 'Ok'] !== true) return false;
+  return d.llm_busy === 1 || d.llm_busy === true;
+}
+
+// null si aucune tâche. Sinon liste [{ agent, task, started_at }].
+function pcTaskInProgress(name) {
+  const tasks = activeTasksOnPc(name, readPourIALocks());
+  if (getDshReserved(name)) tasks.push({ agent: 'dsh', task: 'session dsh en cours', started_at: null });
+  if (pcLlmBusyNow(name)) tasks.push({ agent: 'llm', task: 'inférence en cours', started_at: null });
+  return tasks.length ? tasks : null;
+}
+
+// null si PC non géré par le watchdog, actif ou eteint. Sinon :
 //   { blocked, cronAt, shutdownAtMs, idleMin }
+// blocked+busy = une tâche tourne : aucune extinction, aucun compte à rebours.
 function getAutoShutdown(name) {
   const key = WATCHDOG_MAP[name];
   if (!key) return null;
   const st = loadWatchdogState();
   if (!st || !st[key]) return null;
   const pc = st[key];
-  if (!pc.idle_since || pc.off_since) return null;
+  if (pc.off_since) return null;
+
+  // Tâche en cours = preuve live -> on ne prévoit rien du tout.
+  const tasks = pcTaskInProgress(name);
+  if (tasks) {
+    return { blocked: true, busy: true, tasks: tasks.slice(0, 3),
+             label: taskSummary(tasks), cronAt: null, shutdownAtMs: null, idleMin: 0 };
+  }
+
+  if (!pc.idle_since) return null;
   const startMs = parseParisNaive(pc.idle_since);
   if (startMs === null) return null;
   if (startMs > Date.now()) return null; // horloge incoherente : aucune prevision fiable
   const idleMin = Math.floor((Date.now() - startMs) / 60000);
 
   if (pc.blocked_by_cron) {
-    return { blocked: true, cronAt: hhmmNaive(pc.blocked_by_cron), shutdownAtMs: null, idleMin: idleMin };
+    return { blocked: true, busy: false, cronAt: hhmmNaive(pc.blocked_by_cron), shutdownAtMs: null, idleMin: idleMin };
   }
 
   // ETA = max(idle_since + IDLE_MIN, extend_until), arrondi au prochain tick
@@ -803,7 +868,7 @@ function getAutoShutdown(name) {
   let add = (WATCHDOG_TICK_MIN - (m % WATCHDOG_TICK_MIN)) % WATCHDOG_TICK_MIN;
   if (add === 0 && eta.getSeconds() !== 0) add = WATCHDOG_TICK_MIN;
   if (add > 0) eta.setMinutes(m + add, 0, 0); else eta.setSeconds(0, 0);
-  return { blocked: false, cronAt: null, shutdownAtMs: eta.getTime(), idleMin: idleMin };
+  return { blocked: false, busy: false, cronAt: null, shutdownAtMs: eta.getTime(), idleMin: idleMin };
 }
 
 // Worker DSH : PC dont le LLM est réservé par une session dsh en cours
@@ -846,24 +911,64 @@ function pcPayload(name) {
   });
 }
 
+// Carte PC complète : métriques machine du collecteur + vérité du serveur LLM.
+// Le collecteur SSH ne connaît qu'un nom de binaire (llama-server) et peut se
+// tromper (« arrêté » alors que NInfer sert) ; la sonde HTTP et la ligne de
+// commande du processus, elles, ne dépendent ni du nom du binaire ni de qui a
+// lancé le serveur. mergeCardLlm fusionne les deux sans jamais inventer.
+// Au démarrage à froid (aucune sonde encore en cache), on attend UNE sonde bornée
+// à 4 s : la carte ne doit pas afficher « arrêté » simplement parce que personne
+// n'avait encore interrogé /api/llm-occupancy.
+function pcCardPayload(name, done) {
+  const answer = () => {
+    const src = occCardLlmSources(name);
+    done(mergeCardLlm(pcPayload(name), src.node, src.proc));
+  };
+  if (OCC.cache) return answer();
+  let answered = false;
+  const once = () => { if (answered) return; answered = true; answer(); };
+  const timer = setTimeout(once, 4000);
+  getOccupancy().then(() => { clearTimeout(timer); once(); })
+    .catch(() => { clearTimeout(timer); once(); });
+}
+
 // API: PC Gabriel
 app.get('/api/pc-gabriel', (req, res) => {
-  res.json(pcPayload('gabriel'));
+  pcCardPayload('gabriel', (p) => res.json(p));
 });
 
 // API: PC Louis
 app.get('/api/pc-louis', (req, res) => {
-  res.json(pcPayload('louis'));
+  pcCardPayload('louis', (p) => res.json(p));
 });
 
 // API: PC Marie
 app.get('/api/pc-marie', (req, res) => {
-  res.json(pcPayload('marie'));
+  pcCardPayload('marie', (p) => res.json(p));
 });
 
 // API: PC SkillORP (ex-carte « PC BonCoin » — backend skillorp-dashboard :3036)
+// Le collecteur SSH peut ne pas connaître le moteur (NInfer) ou être en retard :
+// on fusionne avec la sonde HTTP /api/llm-occupancy, qui interroge directement
+// /props · /v1/models · /slots du serveur. Le collecteur reste la source du CPU,
+// de la RAM, des GPU et des slots machine.
 app.get('/api/pc-boncoin', (req, res) => {
-  res.json(pcPayload('boncoin'));
+  const base = pcPayload('boncoin');
+  const src = occCardLlmSources('boncoin');
+  if (src.node || src.proc) return res.json(mergeCardLlm(base, src.node, src.proc));
+  // Pas encore de sonde en cache : on en lance une, bornée à 4 s (la carte ne
+  // doit pas attendre plus ; le prochain poll aura la valeur).
+  let answered = false;
+  const answer = (node) => {
+    if (answered) return;
+    answered = true;
+    res.json(mergeCardLlm(base, node || null, src.proc));
+  };
+  const timer = setTimeout(() => answer(null), 4000);
+  getOccupancy().then((p) => {
+    clearTimeout(timer);
+    answer((p.nodes || []).find((n) => n && n.id === 'boncoin') || null);
+  }).catch(() => { clearTimeout(timer); answer(null); });
 });
 
 // API: prolonger le compte à rebours d'extinction d'un PC de 30 min.
@@ -1097,11 +1202,45 @@ const OCC_NODES = [
   { id: 'gabriel', letter: 'G', label: 'Gabriel .224', host: LLM224_HOST, port: LLM224_PORT, engine: 'strata' },
   { id: 'marie', letter: 'M', label: 'Marie .57', host: '192.168.3.57', port: 8080, engine: 'llama' },
   { id: 'louis', letter: 'L', label: 'Louis .206', host: '192.168.3.206', port: 8080, engine: 'llama' },
-  { id: 'boncoin', letter: 'S', label: 'SkillORP .249', host: '192.168.3.249', port: 8080, engine: 'llama' },
+  { id: 'boncoin', letter: 'S', label: 'SkillORP .249', host: '192.168.3.249', port: 8080, engine: 'ninfer' },
 ];
 const OCC_CACHE_MS = 1000;      // cache court : page 3 s + plugin 5 s + tray 5 s = 1 sonde/s max
 const OCC_TIMEOUT_MS = 2000;    // par appel, jamais bloquant
-const OCC = { cache: null, cacheTs: 0, inflight: null, models: {}, modelsTs: {}, prompts: {} };
+const OCC = { cache: null, cacheTs: 0, inflight: null, models: {}, modelsTs: {}, engines: {}, prompts: {},
+  props: {}, propsTs: {},
+  // Relevé par PROCESSUS (SSH `ps`), dernier recours quand le serveur ne répond
+  // pas en HTTP : { data: occParseProc(...), ts }. Rafraîchi en tâche de fond.
+  procs: {}, procTs: {} };
+
+// Dernier état LLM vu, persisté : un redémarrage du dashboard pendant qu'un PC est
+// éteint ne doit pas effacer modèle / moteur / quantification de la carte.
+const OCC_CACHE_FILE = path.join(__dirname, 'data', 'occ-cache.json');
+function occLoadCache() {
+  try {
+    const j = JSON.parse(fs.readFileSync(OCC_CACHE_FILE, 'utf8'));
+    if (j && j.models) OCC.models = j.models;
+    if (j && j.engines) OCC.engines = j.engines;
+    if (j && j.props) OCC.props = j.props;
+    // Dernier relevé de processus : conservé seulement s'il est encore frais, pour
+    // que le redémarrage du dashboard ne fasse pas retomber la carte .224 sur les
+    // données (fausses) du collecteur pendant les quelques secondes du premier SSH.
+    if (j && j.procs) {
+      Object.keys(j.procs).forEach((id) => {
+        const p = j.procs[id];
+        if (p && p.data && p.ts && (Date.now() - p.ts) < OCC_PROC_FRESH_MS) OCC.procs[id] = p;
+      });
+    }
+  } catch (e) { /* premier démarrage : pas de cache */ }
+}
+let occCacheTimer = null;
+function occSaveCacheSoon() {
+  if (occCacheTimer) return;
+  occCacheTimer = setTimeout(() => {
+    occCacheTimer = null;
+    try { fs.writeFileSync(OCC_CACHE_FILE, JSON.stringify({ models: OCC.models, engines: OCC.engines, props: OCC.props, procs: OCC.procs })); }
+    catch (e) { /* disque indisponible : on réessaiera au prochain changement */ }
+  }, 5000);
+}
 
 function occJson(host, port, urlPath) {
   return new Promise((resolve) => {
@@ -1163,46 +1302,283 @@ function occCardFresh(name) {
   return pcCache[name + 'Ok'] === true && ts > 0 && (Date.now() - ts) < 180000;
 }
 
+// Sous-ensemble de /props réellement exploité (le payload complet pèse ~10 Ko).
+function occPropsSubset(p) {
+  if (!p || typeof p !== 'object') return null;
+  const dgs = p.default_generation_settings || {};
+  return {
+    build_info: p.build_info || null,
+    model_alias: p.model_alias || null,
+    model_path: p.model_path || null,
+    model_ftype: p.model_ftype || null,
+    total_slots: (typeof p.total_slots === 'number') ? p.total_slots : null,
+    mmproj_path: p.mmproj_path || null,
+    n_ctx: (typeof dgs.n_ctx === 'number') ? dgs.n_ctx : null,
+    // Cache KV exposé par certains moteurs (NInfer --kv-dtype, Basalt `kv`).
+    // llama.cpp ne l'expose pas dans /props : sa valeur vient de la cmdline.
+    kv: p.kv || p.kv_dtype || p.kv_cache_type || null,
+  };
+}
+
+// SSH de secours pour identifier le MOTEUR sur un PC ÉTEINT (aucune réponse HTTP).
+// Le .224 est en dual-boot : sous Windows le compte est « Gabriel » (pas « gab »),
+// et son shell est PowerShell/cmd — pas de `ps -eo args`. Sous Windows, /props
+// (port 8080) reste la source préférée dès que le serveur répond ; la lecture des
+// processus (lecture seule) n'est que le dernier recours quand le port se tait
+// (Strata met plusieurs minutes à charger 262k de contexte).
+const ENGINE_SSH = {
+  gabriel: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 Gabriel@192.168.3.224',
+  louis: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 gab@192.168.3.206',
+  marie: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 -i /root/.ssh/id_ed25519_marie gab@192.168.3.57',
+  boncoin: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 gab@192.168.3.249',
+};
+
+const ENGINE_SSH_PS = "ps -eo args --no-headers 2>/dev/null | grep -Ei 'ninfer|llama-server|serve/server.py|strata|basalt' | grep -v grep | head -3";
+// Windows : liste les moteurs connus avec leur ligne de commande (une par ligne).
+// `Where-Object Name -match` filtre sur le NOM, donc les chemins de config
+// (« basalt-run ») ne créent pas de bruit. Deux précautions apprises sur .224 :
+//  - PowerShell passe en `-EncodedCommand` (UTF-16LE base64) : aucun guillemet à
+//    imbriquer dans ssh/cmd, plus de casse possible ;
+//  - Win32_Process.CommandLine peut être VIDE (process élevé, ou pendant un long
+//    chargement) : pour strata.exe, on relit alors son fichier de lancement
+//    strata-<pack>.json (le .log le plus récent) et on reconstruit la même ligne
+//    de commande. Lecture seule, aucun lancement.
+const WIN_PROC_PS_SCRIPT = [
+  "$ProgressPreference='SilentlyContinue'",
+  "$procs = Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'basalt|strata|llama|ninfer' }",
+  "foreach ($p in $procs) { $p.ProcessId.ToString() + ' ' + $p.Name + ' ' + $p.CommandLine }",
+  "$srv = $procs | Where-Object { $_.Name -eq 'strata.exe' } | Select-Object -First 1",
+  "if ($srv -and -not $srv.CommandLine) {",
+  "  $cand = Get-ChildItem 'C:\\llm\\strata\\strata-*.json' -ErrorAction SilentlyContinue |",
+  "    ForEach-Object { $log = [IO.Path]::ChangeExtension($_.FullName, '.log'); if (Test-Path $log) { [pscustomobject]@{ J = $_.FullName; T = (Get-Item $log).LastWriteTime } } } |",
+  "    Sort-Object T -Descending | Select-Object -First 1",
+  "  if ($cand) {",
+  "    $j = Get-Content $cand.J -Raw | ConvertFrom-Json",
+  "    $a = @()",
+  "    foreach ($x in $j.args) { if ($x -match '\\s') { $a += ('\"' + $x + '\"') } else { $a += $x } }",
+  "    ([string]$j.exe) + ' --serve ' + ($a -join ' ') + ' --port ' + [string]$j.port",
+  "  }",
+  "}",
+].join('\n');
+const WIN_PROC_PS = 'powershell -NoProfile -EncodedCommand '
+  + Buffer.from(WIN_PROC_PS_SCRIPT, 'utf16le').toString('base64');
+const PROC_PROBE_CMD = { gabriel: WIN_PROC_PS };
+
+// Citation POSIX d'une commande distante (les guillemets simples internes du
+// PowerShell ne doivent pas être interprétés par le shell local).
+function occShellQuote(s) {
+  return "'" + String(s).replace(/'/g, "'\\''") + "'";
+}
+
+// Sonde SSH NON BLOQUANTE : un PC éteint ne doit pas figer l'event loop du dashboard
+// (execSync 8-12 s = page gelée). On lit le cache tout de suite, le résultat arrive après.
+// Elle sert à DEUX choses :
+//  1. identifier le moteur quand aucune sonde HTTP ne répond (étape 3 de occResolveEngine) ;
+//  2. reconstruire la vérité de la carte LLM depuis la ligne de commande du processus
+//     (OCC.procs) quand le serveur n'expose rien en HTTP — moteur, modèle,
+//     quantification, contexte, slots. C'est ce qui rend la détection indépendante
+//     du nom du binaire ET de celui qui a lancé le serveur.
+const OCC_PROC_TTL_MS = 45000;      // un `ps` SSH par nœud au plus toutes les 45 s
+const OCC_PROC_FRESH_MS = 180000;   // au-delà, le relevé de processus n'est plus une preuve
+const occSshBusy = {};
+function occProbeProcAsync(nodeId) {
+  const ssh = ENGINE_SSH[nodeId];
+  if (!ssh || occSshBusy[nodeId]) return;
+  const now = Date.now();
+  if (OCC.procTs[nodeId] && (now - OCC.procTs[nodeId]) < OCC_PROC_TTL_MS) return;
+  occSshBusy[nodeId] = true;
+  OCC.procTs[nodeId] = now;
+  // `|| true` (POSIX) : sans ça, `grep` sans résultat sort en 1 et on confondrait
+  // « aucun serveur » (info utile) avec « SSH injoignable » (pas d'info).
+  // Windows n'a pas de `||` : sa commande PowerShell renvoie déjà 0 sans résultat.
+  const remoteCmd = PROC_PROBE_CMD[nodeId] || (ENGINE_SSH_PS + ' || true');
+  // Windows : PowerShell à froid + machine à 100 % de CPU = ~9-15 s. Un timeout
+  // trop court (12 s) faisait échouer la sonde et la carte retombait « arrêté ».
+  const probeTimeout = PROC_PROBE_CMD[nodeId] ? 20000 : 12000;
+  require('child_process').exec(ssh + ' ' + occShellQuote(remoteCmd), { timeout: probeTimeout }, (err, stdout) => {
+    occSshBusy[nodeId] = false;
+    if (err) {
+      // Machine muette / SSH lent : on garde le dernier relevé (il vieillit) mais
+      // on retente dans 15 s au lieu de 45 s — la carte .224 doit se corriger vite.
+      OCC.procTs[nodeId] = Date.now() - OCC_PROC_TTL_MS + 15000;
+      return;
+    }
+    const parsed = occParseProc(stdout, null);
+    if (parsed) {
+      const ts = Date.now();
+      OCC.procs[nodeId] = { data: parsed, ts: ts };
+      if (parsed.engine) { OCC.engines[nodeId] = { engine: parsed.engine, src: 'process', ts: ts }; }
+      occSaveCacheSoon();   // conserve aussi le relevé de processus (redémarrages)
+    } else {
+      // La machine répond et aucun serveur d'inférence ne tourne : c'est une
+      // information, pas une absence d'information.
+      delete OCC.procs[nodeId];
+      occSaveCacheSoon();
+    }
+  });
+}
+
+// Vérité LLM d'une carte : nœud d'occupation (HTTP) si en ligne, sinon relevé de
+// processus frais, sinon rien. `llm_source` dit au front d'où vient l'état.
+function occCardLlmSources(name) {
+  const node = (OCC.cache && OCC.cache.nodes)
+    ? OCC.cache.nodes.find((n) => n && n.id === name)
+    : null;
+  const p = OCC.procs[name];
+  const proc = (p && p.data && (Date.now() - p.ts) < OCC_PROC_FRESH_MS) ? p.data : null;
+  if (!node || node.state !== 'online') occProbeProcAsync(name);
+  return { node: node, proc: proc };
+}
+
+// Moteur + provenance. Ordre de confiance :
+//  1. build_info du serveur qui répond (Linux ET Windows) — aucun nom de PC en dur ;
+//  2. dernier build_info vu (< 10 min) ;
+//  3. PC éteint : cmdline lue en SSH (asynchrone, cache 2 min) ;
+//  4. à défaut : moteur configuré (celui que démarrera « Boot LLM »).
+async function occResolveEngine(node, props, state, ts, procData) {
+  if (props && props.build_info && state === 'online') {
+    const e = occDetectEngine(props.build_info, null);
+    if (e) {
+      OCC.engines[node.id] = { engine: e, src: 'probe', ts: ts };
+      occSaveCacheSoon();
+      return { engine: e, src: 'probe' };
+    }
+  }
+  // Ligne de commande du processus, relue récemment : elle décrit ce qui tourne
+  // MAINTENANT. Un cache « probe » peut décrire un moteur précédent (après un
+  // reboot, Marie a été annoncée NInfer alors que llama-server tournait) → le
+  // processus frais passe avant le cache — et avant un /props de cache hors ligne.
+  if (procData && procData.engine) {
+    OCC.engines[node.id] = { engine: procData.engine, src: 'process', ts: ts };
+    occSaveCacheSoon();
+    return { engine: procData.engine, src: 'process' };
+  }
+  if (props && props.build_info) {
+    const e = occDetectEngine(props.build_info, null);
+    if (e) {
+      OCC.engines[node.id] = { engine: e, src: 'probe', ts: ts };
+      occSaveCacheSoon();
+      return { engine: e, src: 'probe' };
+    }
+  }
+  const c = OCC.engines[node.id];
+  // PC éteint : on rafraîchit en tâche de fond (cache 2 min) mais on répond tout de suite
+  // avec le dernier moteur connu, même ancien (sinon un redémarrage du dashboard l'efface).
+  if (state !== 'online' && (!c || (ts - c.ts) > 120000)) occProbeProcAsync(node.id);
+  if (c && c.engine) {
+    return { engine: c.engine, src: (c.src === 'process' || c.src === 'probe') ? c.src : 'last' };
+  }
+  return { engine: node.engine, src: 'config' };
+}
+
 async function occProbeNode(node) {
   const ts = Date.now();
-  let slotsRes = null, statusRes = null, healthRes = null, propsRes = null;
+  // /props pèse ~10 Ko : relu seulement s'il est inconnu ou vieux de 5 min. Il porte le
+  // moteur (build_info), le modèle ET la quantification — quel que soit l'OS du serveur.
+  // …et retenté à chaque cycle tant que build_info est inconnu : après un reboot du PC
+  // le cache peut contenir un /props vide, et un moteur deviné faux vaut moins que rien.
+  const needProps = !OCC.props[node.id] || !OCC.props[node.id].build_info
+    || (Date.now() - (OCC.propsTs[node.id] || 0)) > 300000;
+  // /v1/models est la sonde de VIVACITÉ la moins chère : elle répond même quand
+  // /slots est lent (262k de contexte sur WiFi) ou refusé. Sans elle, un serveur
+  // qui tourne passait « offline » et la carte affichait « arrêté ».
+  const reqs = [
+    occJson(node.host, node.port, '/slots'),
+    needProps ? occJson(node.host, node.port, '/props') : Promise.resolve(null),
+    occJson(node.host, node.port, '/v1/models'),
+  ];
   if (node.engine === 'strata') {
-    const r = await Promise.all([
-      occJson(node.host, node.port, '/slots'),
-      occJson(node.host, node.port, '/status'),
-      occJson(node.host, node.port, '/health'),
-    ]);
-    slotsRes = r[0]; statusRes = r[1]; healthRes = r[2];
-  } else {
-    // /props pèse ~10 Ko : relu seulement si le modèle est inconnu ou vieux de 5 min.
-    const needProps = !OCC.models[node.id] || (Date.now() - (OCC.modelsTs[node.id] || 0)) > 300000;
-    const r = await Promise.all([
-      occJson(node.host, node.port, '/slots'),
-      needProps ? occJson(node.host, node.port, '/props') : Promise.resolve(null),
-    ]);
-    slotsRes = r[0]; propsRes = r[1];
+    reqs.push(occJson(node.host, node.port, '/status'), occJson(node.host, node.port, '/health'));
   }
+  const r = await Promise.all(reqs);
+  const slotsRes = r[0];
+  const propsRes = r[1];
+  const modelsRes = r[2];
+  const statusRes = node.engine === 'strata' ? r[3] : null;
+  const healthRes = node.engine === 'strata' ? r[4] : null;
+
   const slots = (slotsRes && slotsRes.ok && Array.isArray(slotsRes.data)) ? slotsRes.data : null;
   const st = (statusRes && statusRes.ok && statusRes.data && typeof statusRes.data === 'object') ? statusRes.data : null;
   const health = (healthRes && healthRes.ok && healthRes.data && typeof healthRes.data === 'object') ? healthRes.data : null;
-  const props = (propsRes && propsRes.ok && propsRes.data && typeof propsRes.data === 'object') ? propsRes.data : null;
+  const modelsList = (modelsRes && modelsRes.ok && modelsRes.data && Array.isArray(modelsRes.data.data))
+    ? modelsRes.data.data : null;
+  let props = (propsRes && propsRes.ok && propsRes.data && typeof propsRes.data === 'object') ? propsRes.data : null;
+  const propsFresh = !!props;
+  if (props) { OCC.props[node.id] = occPropsSubset(props); OCC.propsTs[node.id] = ts; occSaveCacheSoon(); }
+  else if (OCC.props[node.id]) props = OCC.props[node.id];
 
   const stats = occSlotsStats(slots);
 
+  const loading = occIsLoading(slotsRes) || occIsLoading(propsRes) || occIsLoading(healthRes);
+  // « En ligne » = le serveur a répondu sur N'IMPORTE laquelle de ses routes.
+  // /props ne compte que s'il vient d'être relu (une valeur en cache ne prouve
+  // pas que le serveur tourne encore) ; /v1/models et /slots, eux, sont live.
+  const online = !!(slots || st || health || loading || propsFresh || modelsList);
+
+  // Ligne de commande du processus relue récemment (SSH, lecture seule) : source
+  // de vérité de secours pour moteur / modèle / poids / KV / ctx / slots quand
+  // HTTP se tait (Strata charge 262k de contexte pendant plusieurs minutes).
+  const procNow = OCC.procs[node.id];
+  const procData = (procNow && procNow.data && (ts - procNow.ts) < OCC_PROC_FRESH_MS) ? procNow.data : null;
+  const hasServingProc = !!(procData && (procData.engine || procData.model));
+  // État honnête : « En cours de démarrage » quand un processus serveur vit mais
+  // que le port ne répond pas encore — jamais « Arrêté » dans ce cas.
+  const state = occCardState(online, hasServingProc, occCardFresh(node.id));
+
   let model = OCC.models[node.id] || null;
-  if (health && health.model) model = String(health.model);
-  if (props && props.model_path) model = String(props.model_path).split('/').pop() || model;
-  if (model) { OCC.models[node.id] = model; OCC.modelsTs[node.id] = Date.now(); }
+  const healthModel = (health && health.model) ? String(health.model) : null;
+  // Nom réellement affichable : un model_alias qui est un CHEMIN (llama.cpp) ne doit
+  // pas remplacer le nom du fichier — cf. lib/occ.js occPickModelName.
+  const picked = occPickModelName(props, healthModel);
+  const modelsId = modelsList && modelsList.length ? String(modelsList[0].id || '') : '';
+  if (picked) model = picked;
+  else if (healthModel) model = healthModel;
+  else if (modelsId && !/[\\/]/.test(modelsId)) model = modelsId;
+  // HTTP muet : le processus frais décrit ce qui tourne MAINTENANT et prime sur
+  // le cache /props (qui peut décrire le lancement précédent).
+  if (!online && procData && procData.model) model = procData.model;
+  else if (!model && procData && procData.model) model = procData.model;
+  if (model && /[\\/]/.test(String(model))) model = modelBasename(model) || model;
+  if (model) { OCC.models[node.id] = model; OCC.modelsTs[node.id] = Date.now(); occSaveCacheSoon(); }
+
+  // Quantification exacte : model_ftype quand il est propre (llama.cpp), sinon
+  // meta.ftype de /v1/models (NInfer : seul endroit où la quant des poids est
+  // exposée), sinon déduite du nom de l'artefact (NInfer « iq4xs », Strata
+  // « -ud-q4_k_xl »), sinon du nom de fichier de la cmdline du processus.
+  const modelsMeta = (modelsList && modelsList[0] && typeof modelsList[0] === 'object'
+    && modelsList[0].meta && typeof modelsList[0].meta === 'object') ? modelsList[0].meta : null;
+  const metaFtype = modelsMeta ? (modelsMeta.ftype || modelsMeta.model_ftype || null) : null;
+  const quant = occPickQuant(props, model, metaFtype) || (procData && procData.quant) || null;
+
+  // Quantification du cache KV, autodétectée : /props (NInfer --kv-dtype, Basalt `kv`)
+  // → ligne de commande du processus (SSH) → cmdline remontée par le collecteur.
+  const cardCmd = (pcCache[node.id] && typeof pcCache[node.id].llm_cmd === 'string'
+    && pcCache[node.id].llm_cmd !== '—') ? pcCache[node.id].llm_cmd : '';
+  // Deux sources « ligne de commande » peuvent coexister (relevé SSH live de la
+  // sonde et llm_cmd du collecteur). Le relevé SSH décrit le processus VIVANT :
+  // il passe avant le collecteur, qui peut raconter le lancement précédent.
+  const cmdKv = occKvFromText(cardCmd);
+  const kvCands = [(props && props.kv) ? occKvFromGeneric(props.kv) : null];
+  if (procData) kvCands.push(procData.kv);
+  if (cmdKv) kvCands.push(cmdKv);
+  const kv = occKvPick(kvCands);
+  const kvLabel = occKvLabel(kv) || '?';
+  const kvDraft = occKvDraftLabel(kv) || null;
+  // Il manque une information que seule la ligne de commande peut donner : on va la
+  // lire en tâche de fond (throttlé 45 s, lecture seule) pour le prochain cycle.
+  if ((state === 'online' || state === 'starting') && (!quant || !kv)) occProbeProcAsync(node.id);
+
+  // Moteur réellement servi + provenance (build_info HTTP, cmdline SSH, ou configuré).
+  const engInfo = await occResolveEngine(node, props, state, ts, procData);
+  const engine = engInfo.engine;
 
   let nctx = stats.n_ctx;
+  if (!nctx && procData && typeof procData.ctx === 'number') nctx = procData.ctx;
   if (!nctx && health && typeof health.max_context === 'number') nctx = health.max_context;
+  if (!nctx && props && typeof props.n_ctx === 'number') nctx = props.n_ctx;
   if (!nctx && props && props.default_generation_settings && typeof props.default_generation_settings.n_ctx === 'number') {
     nctx = props.default_generation_settings.n_ctx;
   }
-
-  const online = !!(slots || st || health);
-  let state = 'online';
-  if (!online) state = occCardFresh(node.id) ? 'stopped' : 'offline';
 
   const promptTokens = stats.prompt_tokens !== null ? stats.prompt_tokens
     : ((st && typeof st.prompt_tokens === 'number') ? st.prompt_tokens : null);
@@ -1221,9 +1597,14 @@ async function occProbeNode(node) {
   if (healthRes && !healthRes.ok) errors.push('/health: ' + healthRes.error);
 
   return {
-    id: node.id, letter: node.letter, label: node.label, engine: node.engine,
+    id: node.id, letter: node.letter, label: node.label, engine: engine,
+    engine_src: engInfo.src,        // probe (HTTP) | process (SSH) | last | config
+    quant: quant,                   // Q4_K_M, IQ4_XS, Q4_K_XL… déduite du serveur
+    kv: kvLabel,                    // cache KV autodétecté (« K q8_0 / V q4_0 », « rk4v4 ») ou « ? »
+    kv_draft: kvDraft,              // cache KV du drafter (llama.cpp -ctkd/-ctvd) si présent
     state: state, model: model, port: node.port,
-    slots: stats.slots || (state === 'online' ? 1 : 0),
+    slots: occPickSlotCount(props && props.total_slots, stats.slots, stats.active)
+      || (procData && procData.slots) || (state === 'online' ? 1 : 0),
     active: active,
     queued: queued,
     busy: (state === 'online') && (busySlots || busyStatus),
@@ -1240,8 +1621,10 @@ async function occProbeNode(node) {
     ctx_pct: ctxPct,
     compactions_est: track.compactions,
     last_compaction_at: track.lastDropTs ? new Date(track.lastDropTs).toLocaleTimeString('fr-FR', { timeZone: 'Europe/Paris' }) : null,
-    vision: !!((health && health.images === true) || (props && props.mmproj_path)),
-    starting: node.engine === 'strata' ? llama224WindowOpen() : false,
+    vision: !!((health && health.images === true) || (props && props.mmproj_path)
+      || (procData && procData.vision)),
+    starting: loading || state === 'starting'
+      || (node.engine === 'strata' ? llama224WindowOpen() : false),
     ts: ts,
     errors: errors,
   };
@@ -1953,6 +2336,45 @@ function sshReachable(ssh) {
   } catch (e) { return false; }
 }
 
+// ─── .224 DUAL-BOOT : compte + OS réels ────────────────────────────────────
+// Sous Windows le compte SSH est `Gabriel` (pas `gab`) et tout passe par
+// PowerShell/cmd. Sous Pop OS c'est `gab` + commandes POSIX. Le compte n'existe
+// que sur SON OS : un `echo` réussi suffit à identifier l'OS. Résultat en cache
+// 60 s (2 connexions SSH seulement quand l'état change).
+const GABRIEL_SEL = { target: null, ts: 0 };
+function resolveGabrielTarget(force) {
+  const now = Date.now();
+  if (!force && GABRIEL_SEL.target && (now - GABRIEL_SEL.ts) < 60000) return GABRIEL_SEL.target;
+  for (const t of REMOTE.GABRIEL_TARGETS) {
+    try {
+      const out = execSync(REMOTE.sshTarget(t.user) + ' "echo ' + REMOTE.OS_MARKER + '"', { timeout: 9000 }).toString();
+      if (out.indexOf(REMOTE.OS_MARKER) !== -1) {
+        GABRIEL_SEL.target = Object.assign({ ssh: REMOTE.sshTarget(t.user) }, t);
+        GABRIEL_SEL.ts = now;
+        return GABRIEL_SEL.target;
+      }
+    } catch (e) { /* compte absent sur cet OS : on essaie le suivant */ }
+  }
+  GABRIEL_SEL.target = null;
+  GABRIEL_SEL.ts = now;
+  return null;
+}
+
+// Exécute un script PowerShell sur .224 via STDIN (`-Command -`) : aucun
+// échappement de quotes à travers ssh/bash, donc aucun risque de casse.
+function runGabrielPs(script, timeoutMs) {
+  const t = resolveGabrielTarget();
+  if (!t) throw new Error('SSH injoignable sur 192.168.3.224 (ni Gabriel@ ni gab@)');
+  if (t.os !== 'windows') throw new Error('PC .224 sous Pop OS — commande Windows impossible');
+  return execSync(REMOTE.sshTarget(t.user) + ' powershell -NoProfile -ExecutionPolicy Bypass -Command -',
+    { input: script, timeout: timeoutMs || 30000 }).toString();
+}
+
+// Vrai si la machine .224 répond, QUEL QUE SOIT l'OS (boot, arrêt soft…).
+function gabrielReachable(force) {
+  return !!resolveGabrielTarget(force);
+}
+
 // /health répond 200 quand le modèle est chargé, 503 pendant le chargement
 function sshLlmReady(ssh) {
   try {
@@ -1991,7 +2413,7 @@ async function runBootJob(pc) {
     let up = false;
     let announced = false;
     while (Date.now() < bootDeadline) {
-      if (sshReachable(t.ssh)) { up = true; break; }
+      if (pc === 'gabriel' ? gabrielReachable() : sshReachable(t.ssh)) { up = true; break; }
       if (!announced) { bootStep(job, 'SSH absent — boot en cours'); announced = true; }
       await sleepMs(BOOT_POLL_MS);
     }
@@ -2127,30 +2549,21 @@ async function runShutJob(pc) {
   try {
     // 1. Kill du LLM (si la machine est debout)
     job.phase = 'kill';
-    let up = sshReachable(t.ssh);
+    let up = (pc === 'gabriel') ? gabrielReachable(true) : sshReachable(t.ssh);
     if (!up) {
-      shutStep(job, 'SSH absent — PC déjà éteint, LLM ignoré');
-    } else {
-      if (pc === 'gabriel') {
-        // .224 : Strata + llama.cpp, stop-strata.sh gère Strata (jamais pkill -f llama)
-        execSync(t.ssh + " '~/script/stop-strata.sh >/tmp/stop-strata-dashboard.log 2>&1; pkill -x llama-server 2>/dev/null; echo OK'", { timeout: 90000 });
-      } else {
-        execSync(t.ssh + " 'pkill llama-server 2>/dev/null; sleep 2; pgrep llama-server >/dev/null 2>&1 && pkill -9 llama-server; echo KILLED'", { timeout: 30000 });
+      // SSH muet ≠ PC éteint. Sur la prise on lit la consommation : une machine qui
+      // consomme encore est allumée (ou son SSH est cassé) → on REFUSE de couper la prise.
+      const w0 = await haPlugPowerW(pc);
+      if (w0 !== null && w0 > SHUT_IDLE_W) {
+        throw new Error('SSH injoignable sur ' + pc + ' alors que la prise consomme ' + Math.round(w0) + ' W — machine allumee ou SSH casse. Extinction annulee, prise laissee ON.');
       }
-      await sleepMs(3000);
-      // Confirmation : le process est vraiment parti (un port mort ne prouve pas un modèle arrêté)
-      if (pc === 'gabriel') {
-        const info = await probeLlama224Async(true);
-        if (info && info.health === true) throw new Error('Le port 8080 repond encore sur 192.168.3.224 — arret LLM non confirme, extinction annulee');
-      } else {
-        let alive = false;
-        try {
-          alive = execSync(t.ssh + " 'pgrep llama-server >/dev/null 2>&1 && echo ALIVE || echo DEAD'", { timeout: 20000 }).toString().indexOf('ALIVE') !== -1;
-        } catch (e) { alive = false; }
-        if (alive) {
-          execSync(t.ssh + " 'pkill -9 llama-server 2>/dev/null; echo OK'", { timeout: 20000 });
-          await sleepMs(2000);
-        }
+      shutStep(job, 'SSH absent + prise sans conso — PC deja eteint, LLM ignore');
+    } else {
+      // Même logique que le bouton « Kill LLM » (ninfer-serve ET llama-server, arrêt
+      // confirmé) : l'ancien pkill llama-server seul laissait NInfer tourner.
+      const k = await killLlmOnPc(pc);
+      if (!k.ok) {
+        throw new Error('LLM toujours actif sur ' + pc + ' — extinction annulee (' + (k.error || k.result || 'arret non confirme') + ')');
       }
       shutStep(job, 'LLM arrete');
     }
@@ -2173,7 +2586,7 @@ async function runShutJob(pc) {
     let off = false;
     let sshDown = 0;
     while (Date.now() < offDeadline) {
-      const stillUp = sshReachable(t.ssh);
+      const stillUp = (pc === 'gabriel') ? gabrielReachable(true) : sshReachable(t.ssh);
       const w = await haPlugPowerW(pc);
       if (stillUp) {
         sshDown = 0;
@@ -2262,14 +2675,76 @@ async function gtdFetch(urlPath, options) {
   throw lastErr || new Error('API GTD injoignable');
 }
 
+// ─── Sondes distantes du LLM (une seule connexion SSH) ──────────────────────
+// Le nom du process dépend du MOTEUR (ninfer-serve, llama-server, python serve/server.py) :
+// une vérification qui ne regarde que `llama-server` déclare « échec » un NInfer qui démarre.
+// On décide donc sur /health (200 = prêt) ET sur la présence d'un des process connus.
+const REMOTE_ALIVE_FN = 'alive() { pgrep -x ninfer-serve >/dev/null 2>&1 || pgrep -x llama-server >/dev/null 2>&1 || pgrep -f serve/server.py >/dev/null 2>&1; }; ';
+const REMOTE_HEALTH = 'c=$(curl -s -m2 -o /dev/null -w %{http_code} http://127.0.0.1:8080/health 2>/dev/null); ';
+
+// Retourne READY | LOADING | DOWN (runRemoteCheck, ci-dessous).
+function sshWaitLlmReady(ssh) {
+  const script = REMOTE_ALIVE_FN
+    + 'i=0; while [ $i -lt 15 ]; do ' + REMOTE_HEALTH
+    + 'if [ "$c" = 200 ]; then echo READY; exit 0; fi; i=$((i+1)); sleep 1; done; '
+    + 'if alive; then echo LOADING; else echo DOWN; fi';
+  return runRemoteCheck(ssh, script, 30000);
+}
+
+// Lance l'arrêt des DEUX moteurs connus puis attend que le port se taise ET que le
+// process disparaisse. Retourne STOPPED | STILL_UP.
+function sshKillLlmAndWait(ssh, sig) {
+  const k = (sig === 9) ? 'pkill -9 -x ninfer-serve 2>/dev/null; pkill -9 -x llama-server 2>/dev/null; ' : 'pkill -x ninfer-serve 2>/dev/null; pkill -x llama-server 2>/dev/null; ';
+  const script = REMOTE_ALIVE_FN + k
+    + 'i=0; while [ $i -lt 20 ]; do ' + REMOTE_HEALTH
+    + 'if [ "$c" != 200 ] && ! alive; then echo STOPPED; exit 0; fi; i=$((i+1)); sleep 1; done; echo STILL_UP';
+  return runRemoteCheck(ssh, script, 40000);
+}
+
+function runRemoteCheck(ssh, script, timeoutMs) {
+  try {
+    return execSync(ssh + " '" + script + "'", { timeout: timeoutMs }).toString().trim();
+  } catch (e) {
+    // L'échec SSH (auth, timeout) n'est PAS une preuve que le LLM tourne ou pas.
+    return 'SSH_ERROR: ' + String(e.message || e).split('\n')[0].slice(0, 160);
+  }
+}
+
 // ─── Kill LLM sur un PC — logique commune aux actions kill_llm et stop_task_soft.
 // Retourne le payload { ok, state?, result?, error? } à renvoyer au client.
 async function killLlmOnPc(pc) {
   if (pc === 'gabriel') {
-    // .224 : deux moteurs possibles, un seul à la fois. stop-strata.sh gère Strata
+    // .224 : dual-boot → le compte et les commandes dépendent de l'OS.
+    const t = resolveGabrielTarget();
+    if (!t) {
+      return { ok: false, state: 'unknown', error: 'SSH injoignable sur 192.168.3.224 (ni Gabriel@ ni gab@) — arret NON confirme.' };
+    }
+    if (t.os === 'windows') {
+      // Stop-Process ciblé : basalt.exe / strata(.exe) / llama-server.exe, ou
+      // python.exe dont la ligne de commande contient serve/server.py. JAMAIS
+      // taskkill /IM python.exe (tuerait les autres scripts Python du PC).
+      let out = '';
+      try {
+        out = runGabrielPs(REMOTE.windowsKillScript(8080), 40000);
+      } catch (e) {
+        return { ok: false, state: 'unknown', error: 'Kill Windows : ' + String(e.message || e).split('\n')[0].slice(0, 160) };
+      }
+      clearLlama224Window();
+      const r = REMOTE.windowsKillResult(out);
+      // La sortie du script dit STOPPED, mais on revérifie par HTTP : un port
+      // 8080 encore ouvert = un process resté vivant (ou un moteur inconnu).
+      if (r.ok) {
+        const info = await probeLlama224Async(true);
+        if (info && info.health === true) {
+          return { ok: false, state: 'running', error: 'Le port 8080 repond encore sur 192.168.3.224 — arret NON confirme.' };
+        }
+      }
+      return r;
+    }
+    // Pop OS : deux moteurs possibles, un seul à la fois. stop-strata.sh gère Strata
     // (serve/server.py + engine/strata) ; pkill -x llama-server gère llama.cpp.
     // ⛔ jamais 'pkill -f llama' : les chemins des builds nvcc contiennent 'llama.cpp'.
-    const stopCmd = "ssh -o StrictHostKeyChecking=no gab@192.168.3.224 '~/script/stop-strata.sh >/tmp/stop-strata-dashboard.log 2>&1; pkill -x llama-server 2>/dev/null; echo OK'";
+    const stopCmd = t.ssh + " '~/script/stop-strata.sh >/tmp/stop-strata-dashboard.log 2>&1; pkill -x llama-server 2>/dev/null; echo OK'";
     spawnDetached(stopCmd);   // détaché : stop-strata.sh attend la VRAM jusqu'à 60 s
     // Retour HONNÊTE : la commande qui répond OK ne prouve rien. On interroge le port
     // jusqu'à ce qu'il se taise, et on ne dit « Arrêté » que là.
@@ -2285,18 +2760,27 @@ async function killLlmOnPc(pc) {
     }
     return { ok: true, state: 'stopped', result: 'LLM arrete — 192.168.3.224:8080 ne repond plus' };
   }
-  let cmd;
+  let ssh;
   if (pc === 'marie') {
-    cmd = "ssh -o StrictHostKeyChecking=no -i /root/.ssh/id_ed25519_marie gab@192.168.3.57 'pkill llama-server 2>/dev/null; echo OK'";
+    ssh = "ssh -o StrictHostKeyChecking=no -i /root/.ssh/id_ed25519_marie gab@192.168.3.57";
   } else if (pc === 'louis') {
-    cmd = "ssh -o StrictHostKeyChecking=no gab@192.168.3.206 'pkill llama-server 2>/dev/null; echo OK'";
+    ssh = "ssh -o StrictHostKeyChecking=no gab@192.168.3.206";
   } else if (pc === 'boncoin') {
-    cmd = "ssh -o StrictHostKeyChecking=no gab@192.168.3.249 'pkill llama-server 2>/dev/null; echo OK'";
+    ssh = "ssh -o StrictHostKeyChecking=no gab@192.168.3.249";
   } else {
-    cmd = "ssh -o StrictHostKeyChecking=no gab@192.168.3.224 'pkill llama-server 2>/dev/null; echo OK'";
+    ssh = "ssh -o StrictHostKeyChecking=no gab@192.168.3.224";
   }
-  const result = execSync(cmd, { timeout: 10000 }).toString().trim();
-  return { ok: true, result: result };
+  // Arrêt + confirmation. Les deux moteurs (ninfer-serve / llama-server) sont ciblés :
+  // `pkill llama-server` seul laissait NInfer tourner en annonçant « OK ».
+  let state = sshKillLlmAndWait(ssh, 15);
+  if (state === 'STILL_UP') state = sshKillLlmAndWait(ssh, 9);
+  if (state === 'STOPPED') {
+    return { ok: true, state: 'stopped', result: 'LLM arrete — le port 8080 ne repond plus sur ' + pc };
+  }
+  if (state.indexOf('SSH_ERROR') === 0) {
+    return { ok: false, state: 'unknown', error: 'Arret NON confirme : SSH injoignable sur ' + pc + ' (' + state.slice(11) + ')' };
+  }
+  return { ok: false, state: 'running', error: 'Le port 8080 repond encore sur ' + pc + ' apres pkill (ninfer-serve / llama-server) — arret NON confirme.' };
 }
 
 // ─── PC Action (POST) — direct SSH to target machine
@@ -2309,7 +2793,15 @@ app.post('/api/pc-action', async (req, res) => {
       let sshHost, sshUser, sshKey;
       if (pc === 'marie') { sshHost = '192.168.3.57'; sshUser = 'gab'; sshKey = '/root/.ssh/id_ed25519_marie'; }
       else if (pc === 'louis') { sshHost = '192.168.3.206'; sshUser = 'gab'; sshKey = ''; }
-      else if (pc === 'gabriel') { sshHost = '192.168.3.224'; sshUser = 'gab'; sshKey = ''; }
+      else if (pc === 'gabriel') {
+        // Windows : pas de /tmp ni de flag auto-kill côté collecteur → on le dit
+        // clairement au lieu d'exécuter une commande POSIX qui échoue.
+        const gt = resolveGabrielTarget();
+        if (gt && gt.os === 'windows') {
+          return res.json({ ok: false, error: 'Auto-kill non disponible sous Windows (flag /tmp non supporté) — utiliser le kill manuel' });
+        }
+        sshHost = '192.168.3.224'; sshUser = 'gab'; sshKey = '';
+      }
       else if (pc === 'boncoin') { sshHost = '192.168.3.249'; sshUser = 'gab'; sshKey = ''; }
       else return res.status(400).json({ ok: false, error: 'PC inconnu' });
 
@@ -2406,12 +2898,45 @@ app.post('/api/pc-action', async (req, res) => {
     
     if (action === 'start_llm') {
       if (pc === 'gabriel') {
-        // Strata met 66-120 s à charger. L'ancien code attendait 23 s puis testait
-        // `pgrep llama-server` : avec Strata (Python + engine/strata) c'était un faux
-        // négatif systématique (« Le LLM n'a pas demarre » alors qu'il chargeait).
-        // Ici : fenêtre de démarrage ouverte, lancement détaché, réponse immédiate.
+        // Dual-boot : compte + commandes selon l'OS réel (Gabriel@/Windows,
+        // gab@/Pop OS). L'ancien code supposait Linux et échouait sous Windows.
+        const gt = resolveGabrielTarget(true);
+        if (!gt) {
+          return res.json({ ok: false, error: 'SSH injoignable sur 192.168.3.224 (ni Gabriel@ ni gab@) — PC éteint, ou sshd absent sur cet OS.' });
+        }
+        // Déjà chargé ? /health 200 = modèle prêt : ne jamais relancer par-dessus.
+        const pre = await probeLlama224Async(true);
+        if (pre && pre.health === true) {
+          return res.json({ ok: true, state: 'running', result: 'LLM deja en service sur 192.168.3.224 — rien a relancer' });
+        }
+        if (gt.os === 'windows') {
+          // Moteur : celui que demande le client, sinon le dernier détecté,
+          // sinon Strata (défaut actuel sous Windows). Basalt est déjà câblé
+          // (start-basalt.bat) pour le jour où il devient le défaut.
+          const reqEngine = (req.body && req.body.engine) ? String(req.body.engine).toLowerCase() : null;
+          const engine = reqEngine || (OCC.engines.gabriel && OCC.engines.gabriel.engine) || 'strata';
+          let out = '';
+          try {
+            out = runGabrielPs(REMOTE.windowsStartScript(engine), 20000);
+          } catch (e) {
+            return res.json({ ok: false, error: 'Demarrage Windows : ' + String(e.message || e).split('\n')[0].slice(0, 160) });
+          }
+          const launched = REMOTE.windowsStartResult(engine, out);
+          if (!launched.ok) return res.json(launched);
+          startLlama224Window(240000);   // Strata/Basalt : 1-2 min de chargement
+          let waitOut = '';
+          try {
+            waitOut = runGabrielPs(REMOTE.windowsWaitScript(8080, 30), 50000);
+          } catch (e) {
+            return res.json({ ok: true, state: 'starting', result: launched.result + ' (verification du port impossible : ' + String(e.message || e).split('\n')[0].slice(0, 120) + ')' });
+          }
+          const w = REMOTE.windowsWaitResult(waitOut);
+          if (w.state === 'running') clearLlama224Window();
+          return res.json(Object.assign({}, launched, w));
+        }
+        // Pop OS : lancement détaché + fenêtre de démarrage (Strata 66-120 s).
         startLlama224Window(180000);
-        const launchCmd = "ssh -o StrictHostKeyChecking=no gab@192.168.3.224 'nohup ~/script/start-default-llm.sh >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
+        const launchCmd = gt.ssh + " 'nohup ~/script/start-default-llm.sh >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
         try {
           spawnDetached(launchCmd);
         } catch (e) {
@@ -2435,16 +2960,21 @@ app.post('/api/pc-action', async (req, res) => {
       }
       // Lancement réel (nohup + sortie masquée, code retour non fiable) — on vérifie ensuite
       const launchCmd = sshPrefix + " 'nohup ~/script/start-default-llm.sh >/dev/null 2>&1 & echo OK'";
-      execSync(launchCmd, { timeout: 20000 });
-      // Laisser ~3s au LLM pour démarrer, puis vérifier que le serveur tourne réellement sur la cible
-      execSync('sleep 3', { timeout: 10000 });
-      const checkCmd = sshPrefix + " 'pgrep llama-server >/dev/null 2>&1 && echo RUNNING || echo STOPPED'";
-      const checkOut = execSync(checkCmd, { timeout: 20000 }).toString().trim();
-      if (checkOut.indexOf('RUNNING') !== -1) {
-        return res.json({ ok: true, result: 'Demarre' });
+      try {
+        execSync(launchCmd, { timeout: 20000 });
+      } catch (e) {
+        return res.json({ ok: false, error: 'SSH injoignable sur ' + pc + ' (' + String(e.message || e).split('\n')[0].slice(0, 120) + ') — lancement impossible' });
       }
-      // La commande a répondu OK mais rien ne tourne : erreur honnête au lieu d'un faux succès
-      return res.json({ ok: false, error: "Le LLM n'a pas demarre sur " + pc + ". Verifier le GPU ou le script distant (~/script/start-default-llm.sh)." });
+      // Confirmation honnête, indépendante du moteur : /health 200 = prêt ; process vivant
+      // mais pas encore 200 = chargement ; ni l'un ni l'autre = échec.
+      // (L'ancien test `pgrep llama-server` déclarait un NInfer « pas démarré ».)
+      const st = sshWaitLlmReady(sshPrefix);
+      if (st === 'READY') return res.json({ ok: true, state: 'running', result: 'Demarre — /health 200 sur ' + pc + ':8080' });
+      if (st === 'LOADING') return res.json({ ok: true, state: 'starting', result: 'Processus LLM lance — modele en chargement (health pas encore 200)' });
+      if (st.indexOf('SSH_ERROR') === 0) {
+        return res.json({ ok: false, error: 'SSH injoignable sur ' + pc + ' (' + st.slice(11) + ')' });
+      }
+      return res.json({ ok: false, error: "Le LLM n'a pas demarre sur " + pc + " (ni ninfer-serve ni llama-server, port 8080 muet). Verifier le GPU et ~/script/start-default-llm.sh." });
     }
 
     if (action === 'shutdown') {
@@ -2454,7 +2984,19 @@ app.post('/api/pc-action', async (req, res) => {
       } else if (pc === 'marie') {
         cmd = "ssh -o StrictHostKeyChecking=no -i /root/.ssh/id_ed25519_marie gab@192.168.3.57 'sudo shutdown -h now; echo OK'";
       } else if (pc === 'gabriel') {
-        cmd = "ssh -o StrictHostKeyChecking=no gab@192.168.3.224 'sudo shutdown -h now; echo OK'";
+        // Dual-boot : shutdown.exe sous Windows, sudo shutdown sous Pop OS.
+        const gt = resolveGabrielTarget(true);
+        if (!gt) return res.json({ ok: false, error: 'SSH injoignable sur 192.168.3.224 (ni Gabriel@ ni gab@)' });
+        if (gt.os === 'windows') {
+          let out = '';
+          try {
+            out = runGabrielPs(REMOTE.windowsShutdownScript(), 20000);
+          } catch (e) {
+            return res.json({ ok: false, error: 'Extinction Windows : ' + String(e.message || e).split('\n')[0].slice(0, 160) });
+          }
+          return res.json(REMOTE.windowsShutdownResult(out));
+        }
+        cmd = gt.ssh + " 'sudo shutdown -h now; echo OK'";
       } else if (pc === 'boncoin') {
         cmd = "ssh -o StrictHostKeyChecking=no gab@192.168.3.249 'sudo -n shutdown -h now; echo OK'";
       } else return res.status(400).json({ ok: false, error: 'PC inconnu' });
@@ -2469,6 +3011,11 @@ app.post('/api/pc-action', async (req, res) => {
 });
 
 // ─── Start────────
+occLoadCache();
 startCreditsCollector();
 startPcCache();
+// Réchauffe tôt la lecture des processus du .224 (Windows) : au premier chargement
+// de la page, la carte doit déjà savoir que Strata tourne même si son port :8080
+// ne répond pas encore (chargement long). Lecture seule, non bloquante.
+setTimeout(() => occProbeProcAsync('gabriel'), 1500);
 app.listen(PORT, () => console.log(`openclaw-dash sur le port ${PORT}`));

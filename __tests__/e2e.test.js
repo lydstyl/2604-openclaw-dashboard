@@ -117,3 +117,27 @@ describe('e2e — routes API locales', () => {
     expect(data).toBeTruthy();
   });
 });
+
+// Cartes PC : la vérité LLM (moteur, poids, cache KV, contexte, slots) doit être
+// présente dans le payload MÊME quand la sonde réseau ne répond pas — au pire à
+// « ? », jamais absente ni inventée. Couvre la régression « carte = arrêté alors
+// que le serveur tourne » et l'ajout poids + cache KV.
+describe('e2e — cartes PC : vérité LLM fusionnée', () => {
+  for (const name of ['pc-marie', 'pc-louis', 'pc-boncoin', 'pc-gabriel']) {
+    it(`GET /api/${name} → champs llm_quant + llm_kv toujours présents`, async () => {
+      const r = await fetch(`${BASE}/api/${name}`);
+      expect(r.status).toBe(200);
+      const data = await r.json();
+      expect(data).toHaveProperty('llm_quant');
+      expect(data).toHaveProperty('llm_kv');
+      expect(typeof data.llm_quant).toBe('string');
+      expect(data.llm_quant.length).toBeGreaterThan(0);
+      // Une quantification n'est jamais une chaîne vide : « ? » quand inconnue.
+      expect(data.llm_kv.length).toBeGreaterThan(0);
+      if (data.llm_status === 'active') {
+        // Si le serveur est déclaré actif, la source est traçable (jamais devinée).
+        expect(['occupancy', 'process', 'collector']).toContain(data.llm_source);
+      }
+    });
+  }
+});

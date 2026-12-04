@@ -2474,6 +2474,9 @@ const BOOT_TARGETS = {
 };
 const BOOT_POLL_MS = 8000;      // sonde SSH pendant le boot
 const BOOT_WAIT_MS = 300000;    // 5 min : BIOS + OS (le .224 peut afficher GRUB)
+// Durée de coupure d'un cycle de prise. 25 s : en dessous, l'alim garde sa charge et
+// la machine ne repart pas (mesuré sur Louis le 04/12/2026 — 14 s = 0 W, 30 s = boot).
+const BOOT_PLUG_OFF_MS = 25000;
 const LLM_WAIT_MS  = 420000;    // 7 min : chargement (Strata 66-120 s, GGUF 27B ~60 s)
 const bootJobs = {};            // pc -> job en mémoire
 
@@ -2764,15 +2767,33 @@ async function runBootJob(pc) {
     } else {
       let st = null;
       try { st = await haSwitchState(entityId); } catch (e) { bootStep(job, 'Etat prise illisible : ' + e.message); }
-      if (st === 'on') {
-        bootStep(job, 'Prise déjà ON');
-      } else {
+      // « Prise ON » ne prouve RIEN sur l'état du PC. Deux cas mesurés sur Louis le
+      // 04/12/2026 : (a) la prise a été rallumée par une tentative précédente, la machine
+      // est restée éteinte ; (b) l'arrêt vient de couper la prise et le boot la rallume
+      // 4 s plus tard — l'alim garde sa charge et ne repart pas. Dans les deux cas le job
+      // attendait 5 min devant un PC à 0 W. Donc : on allume, on LIT la consommation, et
+      // si le PC ne tire rien et ne répond pas en SSH, on fait un vrai cycle OFF 25 s → ON.
+      if (st !== 'on') {
         await haSwitchOn(entityId);
         bootStep(job, 'Prise allumée — attente du courant');
-        for (let i = 0; i < 8; i++) {
-          await sleepMs(2000);
-          try { if (await haSwitchState(entityId) === 'on') break; } catch (e) { /* on continue */ }
-        }
+      }
+      const aliveNow = () => ((pc === 'gabriel') ? gabrielReachable() : sshReachable(t.ssh));
+      let w = await haPlugPowerW(pc);
+      let drew = false;
+      for (let i = 0; i < 8; i++) {          // jusqu'à ~24 s pour voir le courant
+        if (w !== null && w >= 10) { drew = true; break; }
+        if (aliveNow()) { drew = true; break; }
+        await sleepMs(3000);
+        w = await haPlugPowerW(pc);
+      }
+      if (!drew) {
+        bootStep(job, 'PC inerte (' + (w === null ? '?' : Math.round(w)) + ' W, SSH muet) — cycle de prise');
+        await haSwitchOff(entityId);
+        await sleepMs(BOOT_PLUG_OFF_MS);
+        await haSwitchOn(entityId);
+        bootStep(job, 'Prise cyclée (' + Math.round(BOOT_PLUG_OFF_MS / 1000) + ' s OFF) — attente du courant');
+      } else if (st === 'on') {
+        bootStep(job, 'Prise déjà ON');
       }
     }
 
@@ -3221,6 +3242,11 @@ app.post('/api/pc-action', async (req, res) => {
         const llmRes = await fetch('http://' + host + ':8080/v1/chat/completions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          // Borne OBLIGATOIRE : sur un nœud 1 slot, cette requête se met en FILE DERRIÈRE
+          // la génération qu'elle doit interrompre. Un décodage sans limite (n_predict = -1,
+          // vu sur Louis le 04/12/2026 : 160 k tokens) la bloquait indéfiniment et le bouton
+          // ne répondait plus du tout. Au-delà de 150 s on échoue VITE et on le dit.
+          signal: AbortSignal.timeout(150000),
           body: JSON.stringify({
             messages: [
               { role: 'system', content: "Tu aides à interrompre proprement la tâche d'un agent LLM. Réponds en français en 3 blocs courts préfixés FAIT: / RESTE: / FICHIERS: — max 120 mots, sans préambule. Base-toi uniquement sur le prompt fourni." },
@@ -3235,7 +3261,10 @@ app.post('/api/pc-action', async (req, res) => {
         recap = (llmJson.choices && llmJson.choices[0] && llmJson.choices[0].message && llmJson.choices[0].message.content) || '';
         if (!recap.trim()) throw new Error('récap vide');
       } catch (e) {
-        return res.json({ ok: false, error: 'Récap LLM impossible (' + e.message + ') — rien créé, LLM non arrêté' });
+        const cause = (e && e.name === 'TimeoutError')
+          ? 'délai de 150 s dépassé — le nœud est saturé par une génération en cours'
+          : e.message;
+        return res.json({ ok: false, error: 'Récap LLM impossible (' + cause + ') — rien créé, LLM non arrêté. Utiliser « Kill LLM » pour forcer l arrêt.' });
       }
 
       // 2) Tâche GTD de reprise (status Pour IA = remise en dispatch pour reprendre)

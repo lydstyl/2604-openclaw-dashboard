@@ -1203,7 +1203,7 @@ app.get('/api/llm-224', (req, res) => {
 //     cours au moment exact où elle commence.
 const OCC_NODES = [
   { id: 'gabriel', letter: 'G', label: 'Gabriel .224', host: LLM224_HOST, port: LLM224_PORT, engine: 'strata' },
-  { id: 'marie', letter: 'M', label: 'Marie .57', host: '192.168.3.57', port: 8080, engine: 'llama' },
+  { id: 'marie', letter: 'M', label: 'Marie .57', host: '192.168.3.57', port: 8080, engine: 'ninfer' },
   { id: 'louis', letter: 'L', label: 'Louis .206', host: '192.168.3.206', port: 8080, engine: 'llama' },
   { id: 'boncoin', letter: 'S', label: 'SkillORP .249', host: '192.168.3.249', port: 8080, engine: 'ninfer' },
 ];

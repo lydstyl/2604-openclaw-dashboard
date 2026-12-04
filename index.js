@@ -3323,10 +3323,10 @@ app.post('/api/pc-action', async (req, res) => {
         }
         if (gt.os === 'windows') {
           // Moteur : celui que demande le client, sinon le dernier détecté,
-          // sinon Strata (défaut actuel sous Windows). Basalt est déjà câblé
-          // (start-basalt.bat) pour le jour où il devient le défaut.
+          // sinon BASALT (défaut depuis le 04/12/2026 — Strata est RETIRÉ : même
+          // cerveau mais 2x plus lent, cf. vault ia-locale/Basalt_Qwen3.8_Flash_Next).
           const reqEngine = (req.body && req.body.engine) ? String(req.body.engine).toLowerCase() : null;
-          const engine = reqEngine || (OCC.engines.gabriel && OCC.engines.gabriel.engine) || 'strata';
+          const engine = reqEngine || (OCC.engines.gabriel && OCC.engines.gabriel.engine) || 'basalt';
           let out = '';
           try {
             out = runGabrielPs(REMOTE.windowsStartScript(engine), 20000);

@@ -3355,7 +3355,7 @@ app.post('/api/pc-action', async (req, res) => {
           clearLlama224Window();
           return res.json({ ok: false, error: 'Lancement impossible : ' + e.message });
         }
-        return res.json({ ok: true, state: 'starting', result: 'Demarrage lance (Strata, 66-120 s) — l etat se rafraichit tout seul' });
+        return res.json({ ok: true, state: 'starting', result: 'Demarrage lance (moteur par defaut : Basalt, alias qwen3.8 — 3-4 min de chargement des 77,5 GiB) — l etat se rafraichit tout seul' });
       }
       let sshPrefix;
       // Script dans ~/script/ — nohup pour détacher du shell SSH (sinon tué à la fermeture)

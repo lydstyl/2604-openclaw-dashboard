@@ -19,12 +19,14 @@ const { currentEnergyPrice: currentEnergyPriceFrom, parseSolarValue } = require(
 const { renderPage } = require('./lib/page');
 const { getPlugEntity, getPlugPowerEntity, smoothedPower } = require('./lib/plugs');
 const { occSlotsStats, occPickModelName, occDetectEngine, occPickSlotCount, modelBasename,
+        occDecodedOf, occTpsFromDecoded,
         occPickQuant, occDetectEngineFromCmdline, occIsLoading, occParseProc, occCardState,
         occKvFromText, occKvFromGeneric, occKvLabel, occKvDraftLabel, occKvPick,
         occBasaltConfigFields, occBasaltApply, occSplitProcOutput } = require('./lib/occ');
 const REMOTE = require('./lib/remote');
 const { mergeCardLlm } = require('./lib/pc-llm');
 const { activeTasksOnPc, taskSummary } = require('./lib/pc-tasks');
+const { renderMoteursPage } = require('./lib/moteurs');
 
 
 const app  = express();
@@ -1209,9 +1211,34 @@ const OCC_CACHE_MS = 1000;      // cache court : page 3 s + plugin 5 s + tray 5 
 const OCC_TIMEOUT_MS = 2000;    // par appel, jamais bloquant
 const OCC = { cache: null, cacheTs: 0, inflight: null, models: {}, modelsTs: {}, engines: {}, prompts: {},
   props: {}, propsTs: {},
+  // Débit (t/s) des moteurs qui ne le donnent pas : `dec` = dernier relevé
+  // { task, n, t } de /slots, `tps` = dernier débit calculé { tps, ts }.
+  dec: {}, tps: {},
   // Relevé par PROCESSUS (SSH `ps`), dernier recours quand le serveur ne répond
   // pas en HTTP : { data: occParseProc(...), ts }. Rafraîchi en tâche de fond.
   procs: {}, procTs: {} };
+
+// Débit d'un nœud suivi par /slots : on enregistre le compteur et, quand le relevé
+// précédent décrit la MÊME tâche à moins de 20 s, on en déduit le t/s. Aucun appel
+// réseau en plus (le relevé vient de la sonde d'occupation), aucun bench lancé.
+function occTrackDecoded(nodeId, slots, ts) {
+  const cur = occDecodedOf(slots);
+  if (!cur) { delete OCC.dec[nodeId]; return; }
+  const prev = OCC.dec[nodeId];
+  OCC.dec[nodeId] = { task: cur.task, n: cur.n, t: ts };
+  const tps = occTpsFromDecoded(prev, { task: cur.task, n: cur.n, t: ts }, 20000);
+  if (tps !== null) OCC.tps[nodeId] = { tps: tps, ts: ts };
+}
+
+// t/s encore crédible pour l'affichage / l'échantillonnage : 30 s (une génération
+// peut se terminer entre deux sondes sans que la dernière mesure devienne un mensonge
+// sur « ce qui se passe maintenant »). Au-delà : null, on n'invente rien.
+const OCC_TPS_FRESH_MS = 30000;
+function occTpsFresh(nodeId, ts) {
+  const m = OCC.tps[nodeId];
+  if (!m || !(m.tps > 0) || (ts - m.ts) > OCC_TPS_FRESH_MS) return null;
+  return m.tps;
+}
 
 // Dernier état LLM vu, persisté : un redémarrage du dashboard pendant qu'un PC est
 // éteint ne doit pas effacer modèle / moteur / quantification de la carte.
@@ -1584,6 +1611,9 @@ async function occProbeNode(node) {
   else if (OCC.props[node.id]) props = OCC.props[node.id];
 
   const stats = occSlotsStats(slots);
+  // Débit réel : /slots de llama.cpp ne donne pas de t/s, seulement `n_decoded` —
+  // on le suit ici pour que la jauge et le collecteur 5 min aient une source.
+  occTrackDecoded(node.id, slots, ts);
 
   const loading = occIsLoading(slotsRes) || occIsLoading(propsRes) || occIsLoading(healthRes);
   // « En ligne » = le serveur a répondu sur N'IMPORTE laquelle de ses routes.
@@ -1688,7 +1718,9 @@ async function occProbeNode(node) {
     busy_status: busyStatus,        // debug : ce que dit /status (Strata seul)
     phase: (st && st.phase) ? String(st.phase) : null,
     generated: (st && typeof st.generated === 'number') ? st.generated : null,
-    tokens_per_s: (st && typeof st.tokens_per_s === 'number') ? st.tokens_per_s : null,
+    // Strata/Basalt publie son propre `tokens_per_s` ; llama.cpp n'en publie aucun
+    // → on sert la mesure déduite de /slots (delta de n_decoded), périmée à 30 s.
+    tokens_per_s: (st && typeof st.tokens_per_s === 'number') ? st.tokens_per_s : occTpsFresh(node.id, ts),
     elapsed_s: (st && typeof st.elapsed_s === 'number') ? st.elapsed_s : null,
     prompt_tokens: promptTokens,
     prompt_prev: (typeof track.prev === 'number') ? track.prev : null,
@@ -1777,26 +1809,54 @@ function loadSpeedHistory() {
   } catch (e) { return { samples: [] }; }
 }
 
-function sampleLlmSpeed() {
-  getOccupancy().then((payload) => {
-    const now = Date.now();
-    const hist = loadSpeedHistory();
-    (payload.nodes || []).forEach((n) => {
-      if (!n || !n.id) return;
-      if (typeof n.tokens_per_s === 'number' && n.tokens_per_s > 0) {
-        hist.samples.push({
-          ts: now,
-          node: n.id,
-          tps: Math.round(n.tokens_per_s * 10) / 10,
-          prompt_tokens: (typeof n.prompt_tokens === 'number' && n.prompt_tokens > 0) ? n.prompt_tokens : null
-        });
-      }
-    });
-    hist.samples = hist.samples.filter((s) => (now - s.ts) <= SPEED_KEEP_MS);
-    try {
-      require('fs').writeFileSync(LLM_SPEED_HISTORY_FILE, JSON.stringify(hist, null, 1));
-    } catch (e) { console.error('llm-speed-history write:', e.message); }
-  }).catch(() => {});
+// Moteurs qui ne publient pas de débit (llama.cpp) : mesure à deux points, 2,5 s
+// d'écart, sur /slots. Deux requêtes minuscules par nœud OCCUPÉ et par passage
+// (≤ 4 toutes les 5 min) — c'est le prix pour que la jauge se remplisse toute seule
+// quand personne n'a la page ouverte (sinon la sonde d'occupation ne tourne même pas).
+async function measureNodeTps(node) {
+  const a = await occJson(node.host, node.port, '/slots');
+  const da = occDecodedOf(a && a.ok ? a.data : null);
+  if (!da) return null;
+  const t0 = Date.now();
+  await sleepMs(2500);
+  const b = await occJson(node.host, node.port, '/slots');
+  const db = occDecodedOf(b && b.ok ? b.data : null);
+  if (!db) return null;
+  const tps = occTpsFromDecoded({ t: t0, task: da.task, n: da.n },
+                                { t: Date.now(), task: db.task, n: db.n }, 12000);
+  if (tps !== null) OCC.tps[node.id] = { tps: tps, ts: Date.now() };
+  return tps;
+}
+
+async function sampleLlmSpeed() {
+  let payload;
+  try { payload = await getOccupancy(); } catch (e) { return; }
+  const now = Date.now();
+  const hist = loadSpeedHistory();
+  const nodes = payload.nodes || [];
+  for (let i = 0; i < nodes.length; i += 1) {
+    const n = nodes[i];
+    if (!n || !n.id) continue;                       // eslint-disable-line no-continue
+    let tps = (typeof n.tokens_per_s === 'number' && n.tokens_per_s > 0) ? n.tokens_per_s : null;
+    if (tps === null && n.state === 'online' && n.busy) {
+      const cfg = OCC_NODES.find((x) => x.id === n.id);
+      if (cfg) { try { tps = await measureNodeTps(cfg); } catch (e) { tps = null; } }
+    }
+    if (typeof tps === 'number' && tps > 0) {
+      hist.samples.push({
+        ts: now,
+        node: n.id,
+        tps: Math.round(tps * 10) / 10,
+        prompt_tokens: (typeof n.prompt_tokens === 'number' && n.prompt_tokens > 0) ? n.prompt_tokens : null,
+        engine: n.engine || null,                     // ère du chiffre (qwen4 vs qwen3.8…)
+        model: n.model || null
+      });
+    }
+  }
+  hist.samples = hist.samples.filter((s) => (now - s.ts) <= SPEED_KEEP_MS);
+  try {
+    require('fs').writeFileSync(LLM_SPEED_HISTORY_FILE, JSON.stringify(hist, null, 1));
+  } catch (e) { console.error('llm-speed-history write:', e.message); }
 }
 setInterval(sampleLlmSpeed, SPEED_SAMPLE_MS);
 setTimeout(sampleLlmSpeed, 30 * 1000);   // 1er passage 30 s après le démarrage
@@ -1847,6 +1907,10 @@ app.get('/api/llm-speed-7d', (req, res) => {
 app.get('/api/llm-tasks-per-hour', (req, res) => {
   try {
     const h = loadPcTaskHistory();
+    // Une médiane sur 1 ou 2 tâches n'est pas un débit : sous ce seuil la jauge reste
+    // en attente en affichant le compte (n/need). Remis à zéro à chaque bascule de
+    // moteur, l'historique doit donc se remplir tout seul avant d'afficher un chiffre.
+    const TPH_MIN_TASKS = 5;
     // Max pour l'échelle des jauges : UNIQUEMENT les 3 agents qui ont une carte PC
     // (marie=luna, louis=ron, gabriel=harry) — sinon un agent sans carte (ex. serveur
     // hermione, 1 tâche de 1,4 min → 43 tâches/h) fausse l'échelle relative.
@@ -1859,7 +1923,11 @@ app.get('/api/llm-tasks-per-hour', (req, res) => {
         .sort((a, b) => new Date(b.start) - new Date(a.start));
       const last100 = evs.slice(0, 100);
       if (!last100.length) {
-        byAgent[agent] = { ok: false, n: 0 };
+        byAgent[agent] = { ok: false, n: 0, pending: true, need: TPH_MIN_TASKS };
+        return;
+      }
+      if (last100.length < TPH_MIN_TASKS) {
+        byAgent[agent] = { ok: false, pending: true, n: last100.length, need: TPH_MIN_TASKS };
         return;
       }
       const durs = last100.map(e => e.dur_s).sort((a, b) => a - b);
@@ -2357,6 +2425,35 @@ app.get('/', async (req, res) => {
   res.end(html);
 });
 
+
+// ─── Moteurs LLM : page de doc pour configurer les harnais (hermes/dsh/pi) ─
+// Demande (tâche cmx4nfbwf0060pq01xnf8lw4j, 01/12/2026) : une page qui donne,
+// pour chaque PC (Gabriel, Marie, Louis, SkillORP), le couple
+// moteur d'inférence + LLM local et les blocs de config prêts à coller dans
+// n'importe quel harnais. Auto-maintenue : l'état (moteur, modèle, quant,
+// contexte) vient de la sonde d'occupation (getOccupancy, cache 1 s) et les
+// snippets sont GÉNÉRÉS depuis ces données — la doc se met à jour toute
+// seule. Le contexte stable (hardware, scripts de lancement, notes) est dans
+// data/llm-nodes.json (monté rw, relu après 30 s sans restart).
+let llmNodesCache = { ts: 0, data: null };
+function loadLlmNodes() {
+  if (llmNodesCache.data && Date.now() - llmNodesCache.ts < 30000) return llmNodesCache.data;
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'llm-nodes.json'), 'utf8'));
+    llmNodesCache = { ts: Date.now(), data: Array.isArray(j) ? j : [] };
+  } catch (e) { llmNodesCache = { ts: Date.now(), data: [] }; }
+  return llmNodesCache.data;
+}
+
+app.get('/moteurs', async (req, res) => {
+  let liveNodes = [];
+  try { liveNodes = ((await getOccupancy()) || {}).nodes || []; } catch (e) { liveNodes = []; }
+  const ts = new Date().toLocaleTimeString('fr-FR', { timeZone: 'Europe/Paris', hour12: false });
+  const html = renderMoteursPage({ staticNodes: loadLlmNodes(), liveNodes, ts });
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.end(html);
+});
 
 // ─── Boot + LLM : allumer la prise → attendre le boot SSH → lancer le LLM ───
 // Un seul appui, trois étapes, un état lisible par la carte. Contraintes de

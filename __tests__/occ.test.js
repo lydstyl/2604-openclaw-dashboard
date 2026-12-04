@@ -4,7 +4,8 @@ import { describe, it, expect } from 'vitest';
 import { occSlotsStats, occPickModelName, occDetectEngine, occPickSlotCount,
          occPickQuant, occNormalizeQuant, occQuantFromText, occQuantFromMetaFtype, occDetectEngineFromCmdline,
          occIsLoading, occParseProc, occKvFromText, occKvLabel, occKvDraftLabel,
-         occCardState, occQuantFromCmdline, occCmdlineModel } from '../lib/occ.js';
+         occCardState, occQuantFromCmdline, occCmdlineModel,
+         occDecodedOf as occDecodedOfSlots, occTpsFromDecoded } from '../lib/occ.js';
 
 describe('occSlotsStats', () => {
   it('tableau vide → zéro', () => {
@@ -354,5 +355,44 @@ describe('occCardState — état honnête', () => {
     expect(occCardState(true, true, true)).toBe('online');
     expect(occCardState(false, false, true)).toBe('stopped');
     expect(occCardState(false, false, false)).toBe('offline');
+  });
+});
+
+// Débit t/s déduit de /slots (llama.cpp ne publie aucun `tokens_per_s`) — 04/12/2026.
+describe('occDecodedOf', () => {
+  it('extrait id_task + n_decoded du slot en traitement', () => {
+    const d = occDecodedOfSlots([{ id: 0, is_processing: true, id_task: 42, next_token: [{ n_decoded: 120 }] }]);
+    expect(d).toEqual({ task: 42, n: 120 });
+  });
+  it('slot libre : garde le compteur de la derniere tache', () => {
+    const d = occDecodedOfSlots([{ id: 0, is_processing: false, id_task: 7, next_token: [{ n_decoded: 300 }] }]);
+    expect(d).toEqual({ task: 7, n: 300 });
+  });
+  it('sans next_token exploitable → null', () => {
+    expect(occDecodedOfSlots([{ id: 0, is_processing: true }])).toBeNull();
+    expect(occDecodedOfSlots(null)).toBeNull();
+    expect(occDecodedOfSlots([{ next_token: [{ n_decoded: 'x' }] }])).toBeNull();
+  });
+});
+
+describe('occTpsFromDecoded', () => {
+  it('meme tache, 2,5 s, +100 tokens → 40 t/s', () => {
+    expect(occTpsFromDecoded({ task: 1, n: 100, t: 1000 }, { task: 1, n: 200, t: 3500 })).toBe(40);
+  });
+  it('tache differente → null (compteur remis a zero)', () => {
+    expect(occTpsFromDecoded({ task: 1, n: 900, t: 0 }, { task: 2, n: 10, t: 3000 })).toBeNull();
+  });
+  it('fenetre trop longue → null (l inactivite serait comptee comme du calcul)', () => {
+    expect(occTpsFromDecoded({ task: 1, n: 0, t: 0 }, { task: 1, n: 25, t: 60000 })).toBeNull();
+  });
+  it('compteur qui ne bouge pas → null (pas de generation)', () => {
+    expect(occTpsFromDecoded({ task: 1, n: 50, t: 0 }, { task: 1, n: 50, t: 3000 })).toBeNull();
+  });
+  it('valeur aberrante (>1000 t/s) rejetee', () => {
+    expect(occTpsFromDecoded({ task: 1, n: 0, t: 0 }, { task: 1, n: 5000, t: 1000 })).toBeNull();
+  });
+  it('borne personnalisee respectee', () => {
+    expect(occTpsFromDecoded({ task: 1, n: 0, t: 0 }, { task: 1, n: 50, t: 10000 }, 12000)).toBe(5);
+    expect(occTpsFromDecoded({ task: 1, n: 0, t: 0 }, { task: 1, n: 50, t: 10000 }, 5000)).toBeNull();
   });
 });

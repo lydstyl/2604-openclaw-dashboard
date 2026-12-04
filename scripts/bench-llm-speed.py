@@ -137,28 +137,54 @@ def call(node_key, cfg, prompt, results, max_tokens=MAX_TOKENS):
 
     th = threading.Thread(target=_sample, daemon=True)
     th.start()
-    t0 = time.time()
-    try:
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-        timings = usage = model = None
+    # Certains lanceurs imposent `reasoning_effort` en dur (--chat-template-kwargs, ex.
+    # Qwen4 sur Marie/Louis) : le template refuse alors `enable_thinking=false` avec un
+    # 500 Jinja "Conflicting thinking settings". Repli : meme requete SANS
+    # chat_template_kwargs — le modele raisonne, mais `timings.predicted_per_second`
+    # mesure le decode reellement effectue, donc la mesure reste valable.
+    body_nokw = dict(body)
+    body_nokw.pop("chat_template_kwargs", None)
+    payloads = [data, json.dumps(body_nokw).encode()]
+
+    def _stream(raw_data):
+        req = urllib.request.Request(url, data=raw_data, headers={"Content-Type": "application/json"})
+        t, u, m = None, None, None
         with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
             for raw in r:
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
+                chunk = line[5:].strip()
+                if chunk == "[DONE]":
                     break
                 try:
-                    obj = json.loads(payload)
+                    obj = json.loads(chunk)
                 except ValueError:
                     continue
                 if obj.get("model"):
-                    model = obj["model"]
+                    m = obj["model"]
                 if obj.get("usage"):
-                    usage = obj["usage"]
+                    u = obj["usage"]
                 if obj.get("timings"):
-                    timings = obj["timings"]
+                    t = obj["timings"]
+        return t, u, m
+
+    t0 = time.time()
+    try:
+        try:
+            timings, usage, model = _stream(payloads[0])
+        except urllib.error.HTTPError as e:
+            body_err = ""
+            try:
+                body_err = e.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            if len(payloads) > 1 and "thinking" in body_err.lower():
+                sys.stderr.write("%s : template refuse chat_template_kwargs, repli sans\n" % node_key)
+                rec["thinking_kw_dropped"] = True
+                timings, usage, model = _stream(payloads[1])
+            else:
+                raise urllib.error.HTTPError(e.url, e.code, body_err[:300] or str(e), e.hdrs, None)
         rec["wall_s"] = round(time.time() - t0, 2)
         rec["model"] = model
         rec["usage"] = usage

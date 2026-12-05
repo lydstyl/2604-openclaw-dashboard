@@ -25,7 +25,7 @@ const { occSlotsStats, occPickModelName, occDetectEngine, occPickSlotCount, mode
         occBasaltConfigFields, occBasaltApply, occSplitProcOutput } = require('./lib/occ');
 const REMOTE = require('./lib/remote');
 const { mergeCardLlm } = require('./lib/pc-llm');
-const { activeTasksOnPc, taskSummary } = require('./lib/pc-tasks');
+const { activeTasksOnPc, taskSummary, taskInProgressView } = require('./lib/pc-tasks');
 const { renderMoteursPage } = require('./lib/moteurs');
 
 
@@ -644,6 +644,31 @@ app.post('/api/pour-ia/dispatch-now', (req, res) => {
   }
 });
 
+// API: docteur GTD « Pour IA » — registre agents.json ↔ serveurs LLM réels.
+// Détecte les dérives d'id de modèle (bug 05/12/2026 : ancien id → 404 → tâche
+// gelée « IA en cours »), /slots absent (garde fail-closed), profils hors phase.
+// Read-only, sans POST de preuve. exit 0/1/2 = OK / dérive / nœud KO : les trois
+// portent un JSON valide sur stdout → on parse aussi bien le succès que l'échec.
+app.get('/api/pour-ia/doctor', (req, res) => {
+  const ssh = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=8 -o BatchMode=yes -i /root/.ssh/id_ed25519_marie lydstyl@192.168.3.102';
+  let stdout = '';
+  try {
+    stdout = execSync(ssh + " 'python3 /home/lydstyl/.hermes/scripts/pour-ia-doctor.py --json --skip-completion'", { timeout: 90000 }).toString();
+  } catch (e) {
+    stdout = String((e && e.stdout) || '');
+    if (!stdout.trim()) {
+      const err = [e.stdout, e.stderr].filter(Boolean).map(String).join(' ').trim() || String(e.message);
+      return res.status(500).json({ ok: false, error: err.slice(0, 600) });
+    }
+  }
+  try {
+    const report = JSON.parse(stdout);
+    res.json({ ok: true, report });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: 'sortie docteur non-JSON : ' + stdout.slice(0, 300) });
+  }
+});
+
 // ─── Routes ────────────────────────────────────────────────────────────────
 
 // API: credits history
@@ -906,6 +931,10 @@ function pcPayload(name) {
   const fresh = pcCache[name + 'Ok'] === true;
   return Object.assign({}, d, {
     auto_shutdown: getAutoShutdown(name),
+    // Tâches réellement en cours sur ce PC (locks Pour IA vivantes, session dsh,
+    // inférence) — vue prête à afficher, indépendante du watchdog (demande
+    // Gabriel 05/12/2026 : « je veux savoir la tâche en cours sur la carte PC »).
+    tasks_in_progress: taskInProgressView(pcTaskInProgress(name)),
     dsh_reserved: getDshReserved(name),
     auto_off_disabled: getAutoOffDisabled(name),
     _stale: !fresh || (ageS !== null && ageS > PC_STALE_AFTER_S),

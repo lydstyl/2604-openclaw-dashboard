@@ -2,7 +2,7 @@
 // Règle : une tâche vivante hébergée par un PC interdit tout compte à rebours
 // d'extinction sur ce PC.
 import { describe, it, expect } from 'vitest';
-import { activeTasksOnPc, taskSummary, normAgent, POUR_IA_AGENT_PC_CARD } from '../lib/pc-tasks.js';
+import { activeTasksOnPc, taskSummary, normAgent, taskInProgressView, POUR_IA_AGENT_PC_CARD } from '../lib/pc-tasks.js';
 
 describe('normAgent', () => {
   it('retire .lock et normalise la casse', () => {
@@ -69,5 +69,46 @@ describe('taskSummary', () => {
   it('vide → chaîne vide (pas de texte inventé)', () => {
     expect(taskSummary([])).toBe('');
     expect(taskSummary(null)).toBe('');
+  });
+});
+
+describe('taskInProgressView', () => {
+  const now = Date.parse('2026-12-05T19:50:00+01:00');
+
+  it('libellé humain + âge en minutes depuis started_at', () => {
+    const v = taskInProgressView(
+      [{ agent: 'luna', task: 'Quittance', started_at: '2026-12-05T19:47:00+01:00' }], now);
+    expect(v).toEqual([{ agent: 'luna', who: 'Luna', name: 'Quittance', age_min: 3 }]);
+  });
+
+  it('dsh et llm ont un libellé dédié', () => {
+    const v = taskInProgressView([
+      { agent: 'dsh', task: 'session dsh en cours' },
+      { agent: 'llm', task: 'inférence en cours' },
+    ], now);
+    expect(v.map(x => x.who)).toEqual(['DSH', 'LLM']);
+  });
+
+  it('agent inconnu → capitalize, âge null sans started_at', () => {
+    const v = taskInProgressView([{ agent: 'gemini', task: 'X' }], now);
+    expect(v[0].who).toBe('Gemini');
+    expect(v[0].age_min).toBeNull();
+  });
+
+  it('tronque le nom au-delà de maxLen', () => {
+    const v = taskInProgressView([{ agent: 'luna', task: 'a'.repeat(100) }], now, 20);
+    expect(v[0].name).toHaveLength(20);
+    expect(v[0].name.endsWith('…')).toBe(true);
+  });
+
+  it('started_at invalide → age_min null (jamais NaN)', () => {
+    const v = taskInProgressView([{ agent: 'luna', task: 'X', started_at: 'pourri' }], now);
+    expect(v[0].age_min).toBeNull();
+  });
+
+  it('entrée vide / null → tableau vide, jamais d’exception', () => {
+    expect(taskInProgressView(null, now)).toEqual([]);
+    expect(taskInProgressView([], now)).toEqual([]);
+    expect(taskInProgressView([null, { agent: 'luna' }], now)).toHaveLength(1); // repli « tâche en cours »
   });
 });

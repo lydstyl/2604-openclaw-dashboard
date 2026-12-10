@@ -3215,22 +3215,29 @@ function gabrielEngineMatches(target, engine, model) {
 // Entrée machine unique : ~/script/start-default-llm.sh <mode> sur le .206.
 //   qwen4    (défaut) : Qwen4-35B-A3B UD-Q4_K_XL servi par NInfer-all, 256k, KV rk4v4
 //   qwen4max          : même modèle, quantification supérieure, 256k (script dédié)
+// Mesures du 10/12/2026 (worker sur .206, llama.cpp b12977 vs NInfer) :
+//   défaut   : 96-115 t/s en contexte profond, KV rk4v4 (4 bits)
+//   qwen4-max: 86 t/s court, 64 t/s à 35k, 36 t/s à 152k, KV q8_0 (8 bits) — plus
+//              fidèle en KV, PLUS LENT en contexte profond. Ce n'est PAS une
+//              quantification de poids supérieure : aucun Q5/Q6 de Qwen4 n'est sur
+//              le disque (Q5_K_M = 27 Go de plus, impossible avec 31 Go de RAM).
 const LOUIS_LLM_CHOICES = {
   qwen4: {
-    mode: 'qwen4', label: 'Qwen4 35B · UD-Q4_K_XL (défaut, NInfer)',
-    match: /qwen4/i, eta: 'chargement NInfer ~65 s',
+    mode: 'qwen4', label: 'Qwen4 35B · UD-Q4_K_XL (défaut, NInfer, KV 4 bits)',
+    // Alias servi par le défaut (NInfer).
+    match: /qwen4-35b-a3b/i, eta: 'chargement NInfer ~65 s',
   },
   qwen4max: {
-    mode: 'qwen4-max', label: 'Qwen4 35B · quantification supérieure (256k)',
-    // Alias distinct obligatoire (sinon impossible de savoir laquelle des deux
-    // quantifications sert) — sinon on considère que ce n'est pas la bonne.
-    match: /qwen4[-_ ]?(q5|max|hi)/i, eta: 'chargement ~2-4 min',
+    mode: 'qwen4-max', label: 'Qwen4 35B · KV 8 bits (llama.cpp, 256k)',
+    // Alias DISTINCT (qwen4-35b-max) : sans ça impossible de savoir laquelle des deux
+    // configs sert — le défaut renvoie qwen4-35b-a3b.
+    match: /qwen4-35b-max|qwen4-max|q5/i, eta: 'chargement ~15-60 s',
   },
 };
 
 function louisLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
-  if (/max|q5|hi/.test(s)) return 'qwen4max';
+  if (/max|q5|hi|kv8/.test(s)) return 'qwen4max';
   return 'qwen4';
 }
 
@@ -3522,28 +3529,39 @@ app.post('/api/pc-action', async (req, res) => {
         const switching = st.serving
           ? ' — arrete le moteur en place (' + (st.model || st.engine || 'inconnu') + ')' : '';
         if (gt.os === 'windows') {
-          if (target === 'qwen4') {
-            return res.json({ ok: false, error: 'Qwen4 n est installe que sur la partition Pop OS du .224 — booter Pop OS, ou choisir Flash-Next (Basalt) dans le select.' });
+          // Les DEUX LLM existent aussi sous Windows (raccourcis du Bureau, relevés le
+          // 10/12/2026) : qwen4 → C:\llm\qwen4\start-qwen4.bat (llama-server, alias
+          // qwen4-35b-a3b) ; flashnext → C:\llm\basalt-run\start-basalt.bat (alias
+          // qwen3.8). Port 8080 exclusif et AUCUN des deux .bat ne tue l'autre moteur
+          // → on tue le moteur en place AVANT de lancer, sinon la bascule échoue.
+          // Lancement détaché via Win32_Process (le .bat fait `start /MIN`, qui
+          // mourrait avec le Job Object de la session SSH).
+          const bat = (target === 'qwen4') ? REMOTE.WIN_QWEN4_START : REMOTE.WIN_BASALT_START;
+          const batLabel = bat.split('\\').pop();
+          try {
+            runGabrielPs(REMOTE.windowsKillScript(8080), 45000);
+          } catch (e) {
+            return res.json({ ok: false, error: 'Arret du moteur en place impossible sous Windows : ' + String(e.message || e).split('\n')[0].slice(0, 160) });
           }
-          // Windows : seul Basalt est disponible (script .bat dédié).
           let out = '';
           try {
-            out = runGabrielPs(REMOTE.windowsStartScript('basalt'), 20000);
+            out = runGabrielPs(REMOTE.windowsDetachedScript(bat), 30000);
           } catch (e) {
             return res.json({ ok: false, error: 'Demarrage Windows : ' + String(e.message || e).split('\n')[0].slice(0, 160) });
           }
-          const launched = REMOTE.windowsStartResult('basalt', out);
+          const launched = REMOTE.windowsDetachedResult(batLabel, out);
           if (!launched.ok) return res.json(launched);
-          startLlama224Window(240000);   // Basalt : 1-2 min de chargement
+          startLlama224Window(target === 'qwen4' ? 300000 : 420000);
           let waitOut = '';
           try {
-            waitOut = runGabrielPs(REMOTE.windowsWaitScript(8080, 30), 50000);
+            waitOut = runGabrielPs(REMOTE.windowsWaitScript(8080, 30), 60000);
           } catch (e) {
-            return res.json({ ok: true, state: 'starting', result: launched.result + ' (verification du port impossible : ' + String(e.message || e).split('\n')[0].slice(0, 120) + ')' });
+            return res.json({ ok: true, state: 'starting', engine: target,
+              result: launched.result + ' (verification du port impossible : ' + String(e.message || e).split('\n')[0].slice(0, 120) + ')' });
           }
           const w = REMOTE.windowsWaitResult(waitOut);
           if (w.state === 'running') clearLlama224Window();
-          return res.json(Object.assign({}, launched, w));
+          return res.json(Object.assign({}, launched, w, { engine: target }));
         }
         // Pop OS : UNE seule entrée machine, ~/script/start-default-llm.sh <mode>.
         // Le script arrête lui-même le moteur en place (port 8080 exclusif) et attend
@@ -3589,10 +3607,24 @@ app.post('/api/pc-action', async (req, res) => {
         } catch (e) {
           return res.json({ ok: false, error: 'SSH injoignable sur louis (' + String(e.message || e).split('\n')[0].slice(0, 120) + ') — lancement impossible' });
         }
-        // Confirmation honnête : /health 200 = prêt, process vivant = chargement.
+        // Confirmation honnête : /health 200 ne suffit PAS — l'ANCIEN serveur peut
+        // encore répondre pendant la bascule. On attend que l'ID SERVI soit celui
+        // demandé (15 s max, sinon on répond « en cours » : la carte suit toute seule).
+        let now = null;
+        for (let i = 0; i < 6; i++) {
+          await sleepMs(2500);
+          now = await servedModelAt('192.168.3.206', 8080);
+          if (now && spec.match.test(now)) break;
+        }
+        if (now && spec.match.test(now)) {
+          return res.json({ ok: true, state: 'running', engine: target,
+            result: spec.label + ' en service sur :8080 (' + now + ')' });
+        }
         const st = sshWaitLlmReady(sshL);
-        if (st === 'READY') return res.json({ ok: true, state: 'running', engine: target, result: spec.label + ' demarre — /health 200 sur louis:8080' });
-        if (st === 'LOADING') return res.json({ ok: true, state: 'starting', engine: target, result: 'Demarrage ' + spec.label + ' lance' + switching + ' — ' + spec.eta });
+        if (st === 'LOADING' || (st !== 'SSH_ERROR' && now)) {
+          return res.json({ ok: true, state: 'starting', engine: target,
+            result: 'Demarrage ' + spec.label + ' lance' + switching + ' — ' + spec.eta + ' (modele pas encore annonce)' });
+        }
         if (st.indexOf('SSH_ERROR') === 0) return res.json({ ok: false, error: 'SSH injoignable sur louis (' + st.slice(11) + ')' });
         return res.json({ ok: false, error: "Le LLM n'a pas demarre sur louis (port 8080 muet) — voir /tmp/start-default-llm-dashboard.log sur .206." });
       }

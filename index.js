@@ -3278,6 +3278,10 @@ function louisLlmChoice(v) {
 // ─── Choix du LLM de la carte PC SkillORP (.249) — 10/12/2026 ────────────────
 // Entrée machine unique : ~/script/start-default-llm.sh <mode> <profil>.
 //   unc     (défaut) : Qwen3.8-27B-Uncensored IQ4_XS, NInfer, 256k  — 27 t/s
+//   qwen4-iq3xxs     : Qwen4-35B-A3B GSQ-RCO IQ3_XXS UNCENSORED (17,28 Go,
+//                      abliterated) via NInfer-all. 122,6 t/s à 256k ; contexte
+//                      vérifié jusqu'à 640k (OOM à 768k). Lanceur : stage-layers
+//                      10,30 + kv-capacity explicite, sinon OOM même à 128k.
 //   qwen4            : Qwen4-35B-A3B UD-IQ1_S (10,85 Go) via NInfer-ALL (le
 //                      NInfer stock refuse la famille Qwen4) + table n-grammes
 //                      IQ4_NL (11,5 Go) EN RAM, 256k, KV rk4v4. 131 t/s decode,
@@ -3300,7 +3304,7 @@ const SKILLORP_LLM_CHOICES = {
     match: /qwen4(?!.*iq3)/i, eta: 'chargement NInfer ~3 min',
   },
   qwen4unc: {
-    mode: 'qwen4-iq3xxs', profil: 'PROFIL_IQ3',
+    mode: 'qwen4-iq3xxs', profil: '256k',
     label: 'Qwen4 35B-A3B IQ3_XXS Uncensored (NInfer)',
     match: /iq3|xxs/i, eta: 'chargement NInfer ~3-4 min',
   },
@@ -3313,7 +3317,8 @@ const SKILLORP_LLM_CHOICES = {
 
 function skillorpLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
-  if (/iq3|xxs/.test(s)) return 'qwen4unc';
+  // « qwen4unc » = valeur du select ; « iq3 »/« xxs » = nom de l'artefact servi.
+  if (/iq3|xxs|qwen4unc/.test(s) || (/qwen4/.test(s) && /unc/.test(s))) return 'qwen4unc';
   if (/qwen4/.test(s)) return 'qwen4';
   if (/bonsai|9b|fast|rapide/.test(s)) return 'fast9b';
   return 'unc';

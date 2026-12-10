@@ -2892,6 +2892,11 @@ async function runBootJob(pc) {
       if (pc === 'gabriel' && job.engine) {
         const st = await gabrielServingState();
         if (!st.serving || !st.loaded || !gabrielEngineMatches(job.engine, st.engine, st.model)) already = false;
+      } else if (pc === 'boncoin' && job.engine) {
+        // Un autre LLM peut déjà servir : « déjà en marche » ne veut pas dire
+        // « celui du select ». On compare l'ID SERVI à l'entrée choisie.
+        const curS = await servedModelAt('192.168.3.249', 8080);
+        if (!curS || !SKILLORP_LLM_CHOICES[job.engine].match.test(curS)) already = false;
       }
     }
     if (already) {
@@ -2902,6 +2907,7 @@ async function runBootJob(pc) {
     }
     const mode = (pc === 'gabriel' && job.engine) ? (' ' + GABRIEL_LLM_CHOICES[job.engine].mode)
       : (pc === 'louis' && job.engine) ? (' ' + LOUIS_LLM_CHOICES[job.engine].mode)
+      : (pc === 'boncoin' && job.engine) ? (' ' + SKILLORP_LLM_CHOICES[job.engine].mode + ' ' + SKILLORP_LLM_CHOICES[job.engine].profil)
       : '';
     const launchCmd = t.ssh + " 'nohup ~/script/start-default-llm.sh" + mode + " >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
     if (pc === 'gabriel') {
@@ -2949,6 +2955,7 @@ app.post('/api/pc-boot', (req, res) => {
   // engine : le LLM choisi dans le select de la carte (.224 et .206)
   const bootEngine = (pc === 'gabriel') ? gabrielLlmChoice((req.body || {}).engine)
     : (pc === 'louis') ? louisLlmChoice((req.body || {}).engine)
+    : (pc === 'boncoin') ? skillorpLlmChoice((req.body || {}).engine)
     : null;
   bootJobs[pc] = { pc: pc, engine: bootEngine,
     startedAt: Date.now(), done: false, ok: null, phase: 'plug', error: null, steps: [] };
@@ -3239,6 +3246,44 @@ function louisLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
   if (/max|q5|hi|kv8/.test(s)) return 'qwen4max';
   return 'qwen4';
+}
+
+// ─── Choix du LLM de la carte PC SkillORP (.249) — 10/12/2026 ────────────────
+// Entrée machine unique : ~/script/start-default-llm.sh <mode> <profil>.
+//   unc     (défaut) : Qwen3.8-27B-Uncensored IQ4_XS, NInfer, 256k  — 27 t/s
+//   qwen4            : Qwen4-35B-A3B UD-IQ1_S (10,85 Go) via NInfer-ALL (le
+//                      NInfer stock refuse la famille Qwen4) + table n-grammes
+//                      IQ4_NL (11,5 Go) EN RAM, 256k, KV rk4v4. 131 t/s decode,
+//                      3 337 t/s prefill (10/12/2026). Chargement ~3 min.
+//                      MTP testé et rejeté : 3,3 t/s en pipeline, 15,7 en single.
+//   fast9b           : Ternary-Bonsai-2-9B PQ2_0 + MTP intégrée, llama.cpp
+//                      prism fork, 128k — 173 t/s mesurés le 10/12/2026
+// Mesures du 10/12/2026 sur le .249 (3060 Ti 8 + 5060 Ti 16, sans P2P) :
+//   bonsai 9B : 173,3 t/s decode (MTP acceptance 0,60), chargement 12 s
+//   qwen4 IQ1_S : voir le log ~/ninfer/ninfer-qwen4-iq1-256k.log
+const SKILLORP_LLM_CHOICES = {
+  unc: {
+    mode: 'ninfer-unc', profil: '256k',
+    label: 'Qwen3.8 27B Uncensored (256k, NInfer)',
+    match: /uncensored/i, eta: 'chargement NInfer ~60-90 s',
+  },
+  qwen4: {
+    mode: 'qwen4-iq1', profil: '256k',
+    label: 'Qwen4 35B-A3B IQ1_S (NInfer)',
+    match: /qwen4/i, eta: 'chargement NInfer ~90-150 s',
+  },
+  fast9b: {
+    mode: 'bonsai9b', profil: '128k',
+    label: 'Bonsai 2 9B + MTP (ultra rapide)',
+    match: /bonsai|9b/i, eta: 'chargement llama.cpp ~10-20 s',
+  },
+};
+
+function skillorpLlmChoice(v) {
+  const s = String(v == null ? '' : v).trim().toLowerCase();
+  if (/qwen4/.test(s)) return 'qwen4';
+  if (/bonsai|9b|fast|rapide/.test(s)) return 'fast9b';
+  return 'unc';
 }
 
 // Id du modèle servi sur un nœud OpenAI-compatible (null si muet).
@@ -3627,6 +3672,47 @@ app.post('/api/pc-action', async (req, res) => {
         }
         if (st.indexOf('SSH_ERROR') === 0) return res.json({ ok: false, error: 'SSH injoignable sur louis (' + st.slice(11) + ')' });
         return res.json({ ok: false, error: "Le LLM n'a pas demarre sur louis (port 8080 muet) — voir /tmp/start-default-llm-dashboard.log sur .206." });
+      }
+
+      // ─── PC SkillORP (.249) : select 3 LLM (Uncensored / Qwen4 IQ1_S / Bonsai 9B) ──
+      // Une seule entrée machine : ~/script/start-default-llm.sh <mode> <profil>.
+      // Confirmation HONNÊTE : on ne dit « en service » que si l'ID SERVI est celui
+      // demandé (NInfer met 90-150 s sur Qwen4, llama.cpp 10-20 s sur le 9B).
+      if (pc === 'boncoin') {
+        const target = skillorpLlmChoice(engineChoice);
+        const spec = SKILLORP_LLM_CHOICES[target];
+        const sshS = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 gab@192.168.3.249';
+        const short = (m) => String(m || '').split('/').pop();
+        const cur = await servedModelAt('192.168.3.249', 8080);
+        if (cur && spec.match.test(cur)) {
+          return res.json({ ok: true, state: 'running', engine: target,
+            result: spec.label + ' est deja en service sur :8080 (' + short(cur) + ') — rien a relancer' });
+        }
+        const switching = cur ? ' — arrete le moteur en place (' + short(cur) + ')' : '';
+        const launchCmd = sshS + " 'nohup ~/script/start-default-llm.sh " + spec.mode + ' ' + spec.profil +
+          " >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
+        try {
+          execSync(launchCmd, { timeout: 20000 });
+        } catch (e) {
+          return res.json({ ok: false, error: 'SSH injoignable sur skillorp (' + String(e.message || e).split('\n')[0].slice(0, 120) + ') — lancement impossible' });
+        }
+        let now = null;
+        for (let i = 0; i < 12; i++) {
+          await sleepMs(5000);
+          now = await servedModelAt('192.168.3.249', 8080);
+          if (now && spec.match.test(now)) break;
+        }
+        if (now && spec.match.test(now)) {
+          return res.json({ ok: true, state: 'running', engine: target,
+            result: spec.label + ' en service sur :8080 (' + short(now) + ')' });
+        }
+        const st = sshWaitLlmReady(sshS);
+        if (st === 'LOADING' || (st !== 'SSH_ERROR' && now)) {
+          return res.json({ ok: true, state: 'starting', engine: target,
+            result: 'Demarrage ' + spec.label + ' lance' + switching + ' — ' + spec.eta + ' (modele pas encore annonce)' });
+        }
+        if (st.indexOf('SSH_ERROR') === 0) return res.json({ ok: false, error: 'SSH injoignable sur skillorp (' + st.slice(11) + ')' });
+        return res.json({ ok: false, error: "Le LLM n'a pas demarre sur skillorp (port 8080 muet) — voir /tmp/start-default-llm-dashboard.log sur .249." });
       }
 
       let sshPrefix;

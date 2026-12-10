@@ -848,9 +848,13 @@ function pcLlmBusyNow(name) {
 }
 
 // null si aucune tâche. Sinon liste [{ agent, task, started_at }].
+// La session dsh n'est affichée que sur le PC qui la SERT (dsh_session_pc, écrit
+// par le watchdog depuis le champ "provider" de la dernière requête dsh) : la
+// réservation anti-extinction reste conservatoire et ne doit pas faire croire
+// que tous les workers travaillent (bug signalé par Gabriel 10/12/2026).
 function pcTaskInProgress(name) {
   const tasks = activeTasksOnPc(name, readPourIALocks());
-  if (getDshReserved(name)) tasks.push({ agent: 'dsh', task: 'session dsh en cours', started_at: null });
+  if (getDshServing(name)) tasks.push({ agent: 'dsh', task: 'session dsh en cours', started_at: null });
   if (pcLlmBusyNow(name)) tasks.push({ agent: 'llm', task: 'inférence en cours', started_at: null });
   return tasks.length ? tasks : null;
 }
@@ -871,6 +875,13 @@ function getAutoShutdown(name) {
   if (tasks) {
     return { blocked: true, busy: true, tasks: tasks.slice(0, 3),
              label: taskSummary(tasks), cronAt: null, shutdownAtMs: null, idleMin: 0 };
+  }
+
+  // Réservé pour une session dsh sans en être le PC en service : protégé de
+  // l'extinction (dsh peut basculer sur ce worker) mais AUCUNE tâche affichée.
+  if (getDshReserved(name)) {
+    return { blocked: true, busy: true, reserved_only: true, tasks: [],
+             label: '', cronAt: null, shutdownAtMs: null, idleMin: 0 };
   }
 
   if (!pc.idle_since) return null;
@@ -908,6 +919,21 @@ function getDshReserved(name) {
   return !!(st && st[key] && st[key].dsh_reserved);
 }
 
+// PC qui SERT réellement la session dsh (champ provider de la dernière requête,
+// écrit par pc-idle-watchdog.py). Distinct de dsh_reserved, qui protège TOUS les
+// workers de l'extinction pendant une session (dsh peut basculer de l'un à
+// l'autre) : la réservation ne doit pas s'afficher comme une tâche en cours.
+// État ancien (champ absent) -> repli sur dsh_reserved pour ne rien perdre.
+function getDshServing(name) {
+  const key = WATCHDOG_MAP[name];
+  if (!key) return false;
+  const st = loadWatchdogState();
+  const pc = st && st[key];
+  if (!pc) return false;
+  if (typeof pc.dsh_session_pc === 'boolean') return pc.dsh_session_pc;
+  return pc.dsh_reserved === true;
+}
+
 // Interrupteur on/off de l'extinction auto (toggle sur la carte PC du dashboard).
 // Flag auto_off_disabled ecrit dans state.json par POST /api/pc-:name/auto-off ;
 // le watchdog le verifie avant d'eteindre. null = PC non gere / etat indisponible
@@ -936,6 +962,7 @@ function pcPayload(name) {
     // Gabriel 05/12/2026 : « je veux savoir la tâche en cours sur la carte PC »).
     tasks_in_progress: taskInProgressView(pcTaskInProgress(name)),
     dsh_reserved: getDshReserved(name),
+    dsh_session_pc: getDshServing(name),
     auto_off_disabled: getAutoOffDisabled(name),
     _stale: !fresh || (ageS !== null && ageS > PC_STALE_AFTER_S),
     _age_s: ageS,
@@ -3265,12 +3292,17 @@ const SKILLORP_LLM_CHOICES = {
   unc: {
     mode: 'ninfer-unc', profil: '256k',
     label: 'Qwen3.8 27B Uncensored (256k, NInfer)',
-    match: /uncensored/i, eta: 'chargement NInfer ~60-90 s',
+    match: /qwen3|27b/i, eta: 'chargement NInfer ~60-90 s',
   },
   qwen4: {
     mode: 'qwen4-iq1', profil: '256k',
     label: 'Qwen4 35B-A3B IQ1_S (NInfer)',
-    match: /qwen4/i, eta: 'chargement NInfer ~90-150 s',
+    match: /qwen4(?!.*iq3)/i, eta: 'chargement NInfer ~3 min',
+  },
+  qwen4unc: {
+    mode: 'qwen4-iq3xxs', profil: 'PROFIL_IQ3',
+    label: 'Qwen4 35B-A3B IQ3_XXS Uncensored (NInfer)',
+    match: /iq3|xxs/i, eta: 'chargement NInfer ~3-4 min',
   },
   fast9b: {
     mode: 'bonsai9b', profil: '128k',
@@ -3281,6 +3313,7 @@ const SKILLORP_LLM_CHOICES = {
 
 function skillorpLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
+  if (/iq3|xxs/.test(s)) return 'qwen4unc';
   if (/qwen4/.test(s)) return 'qwen4';
   if (/bonsai|9b|fast|rapide/.test(s)) return 'fast9b';
   return 'unc';

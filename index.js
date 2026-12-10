@@ -1209,6 +1209,38 @@ function probeLlama224Async(force) {
   return new Promise((resolve) => probeLlama224((err, info) => resolve(info), force));
 }
 
+// ─── Qui sert réellement :8080 sur le .224 ? (moteur + modèle + prêt ou en chargement)
+// Source de vérité pour le select « LLM » de la carte — 10/12/2026.
+// PIÈGE mesuré : Basalt n'implémente PAS /props, donc basaltProbeEngine() rend null
+// pendant tout son chargement et on croyait que rien ne servait → appuyer sur
+// « Lancer le LLM » RELANÇAIT le chargement des 77,5 GiB à zéro. Basalt expose en
+// revanche /health.service = "basalt" (+ loaded/loading), c'est ce qu'on lit d'abord.
+function httpJsonP(urlPath, timeoutMs) {
+  return new Promise((resolve) => {
+    httpGetJson(LLM224_HOST, LLM224_PORT, urlPath, timeoutMs || 3000, (err, data) => {
+      resolve(err ? null : data);
+    });
+  });
+}
+
+async function gabrielServingState() {
+  const health = await httpJsonP('/health', 3000);
+  if (!health || (health.status && health.status !== 'ok')) {
+    return { serving: false, loaded: false, engine: '', model: '' };
+  }
+  const models = await httpJsonP('/v1/models', 3000);
+  let model = '';
+  if (models && models.data && models.data[0] && models.data[0].id) model = String(models.data[0].id);
+  if (!model && health.model) model = String(health.model);
+  let engine = String(health.service || '');       // Basalt : "basalt"
+  if (!engine) {
+    const seen = await basaltProbeEngine();          // llama.cpp / Strata : via /props
+    engine = (seen && seen.engine) ? String(seen.engine) : '';
+  }
+  const loaded = (health.loaded === false || health.loading === true) ? false : true;
+  return { serving: true, loaded: loaded, engine: engine, model: model };
+}
+
 // API: état du LLM du .224 (Strata ou llama.cpp) — c'est ce que lit la carte PC Gabriel
 app.get('/api/llm-224', (req, res) => {
   probeLlama224((err, info) => {
@@ -2855,12 +2887,23 @@ async function runBootJob(pc) {
       already = sshLlmReady(t.ssh);
     }
     if (already) {
+      // Le LLM qui sert est-il bien celui demandé (select de la carte), et prêt ?
+      // Basalt répond /health 200 pendant son chargement : « already » ne suffit pas.
+      if (pc === 'gabriel' && job.engine) {
+        const st = await gabrielServingState();
+        if (!st.serving || !st.loaded || !gabrielEngineMatches(job.engine, st.engine, st.model)) already = false;
+      }
+    }
+    if (already) {
       job.ok = true;
       job.phase = 'done';
       bootStep(job, 'LLM déjà en marche sur :8080 — rien à lancer');
       return;
     }
-    const launchCmd = t.ssh + " 'nohup ~/script/start-default-llm.sh >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
+    const mode = (pc === 'gabriel' && job.engine) ? (' ' + GABRIEL_LLM_CHOICES[job.engine].mode)
+      : (pc === 'louis' && job.engine) ? (' ' + LOUIS_LLM_CHOICES[job.engine].mode)
+      : '';
+    const launchCmd = t.ssh + " 'nohup ~/script/start-default-llm.sh" + mode + " >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
     if (pc === 'gabriel') {
       startLlama224Window(LLM_WAIT_MS);
       spawnDetached(launchCmd);
@@ -2903,7 +2946,12 @@ app.post('/api/pc-boot', (req, res) => {
   if (!BOOT_TARGETS[pc]) return res.status(400).json({ ok: false, error: 'PC inconnu' });
   const running = bootJobs[pc];
   if (running && !running.done) return res.json({ ok: true, already: true, job: bootPublic(running) });
-  bootJobs[pc] = { pc: pc, startedAt: Date.now(), done: false, ok: null, phase: 'plug', error: null, steps: [] };
+  // engine : le LLM choisi dans le select de la carte (.224 et .206)
+  const bootEngine = (pc === 'gabriel') ? gabrielLlmChoice((req.body || {}).engine)
+    : (pc === 'louis') ? louisLlmChoice((req.body || {}).engine)
+    : null;
+  bootJobs[pc] = { pc: pc, engine: bootEngine,
+    startedAt: Date.now(), done: false, ok: null, phase: 'plug', error: null, steps: [] };
   runBootJob(pc).catch((e) => {
     bootJobs[pc].done = true; bootJobs[pc].ok = false; bootJobs[pc].phase = 'error'; bootJobs[pc].error = e.message;
   });
@@ -3134,6 +3182,71 @@ function runRemoteCheck(ssh, script, timeoutMs) {
   }
 }
 
+// ─── Choix du LLM de la carte PC Gabriel (select du dashboard, 10/12/2026) ────
+// Deux offres seulement, une seule entrée machine : ~/script/start-default-llm.sh <mode>
+//   qwen4     (défaut) : Qwen4-35B-A3B UD-Q4_K_XL, llama.cpp 2 GPU, ctx 262144, vision+MTP
+//   flashnext          : Qwen3.8-Flash-Next 177B UD-Q4_K_XL (moteur Basalt), 1 GPU 5080
+// Ajouter un LLM plus tard = une entrée ici + un <option> dans le select de la carte.
+const GABRIEL_LLM_CHOICES = {
+  qwen4: { mode: 'qwen4', label: 'Qwen4 35B-A3B', eta: 'chargement llama.cpp 2 GPU, ~1-2 min' },
+  flashnext: { mode: 'basalt', label: 'Flash-Next 177B (Basalt)', eta: 'chargement du pack 77,5 GiB, ~3-4 min' },
+};
+
+// Normalise la valeur du select : tout ce qui ressemble à Basalt/Flash-Next → flashnext,
+// tout le reste (valeur absente, inconnue) → qwen4, le défaut de la machine.
+function gabrielLlmChoice(v) {
+  const s = String(v == null ? '' : v).trim().toLowerCase();
+  if (/basalt|flash[-_ ]?next/.test(s)) return 'flashnext';
+  return 'qwen4';
+}
+
+// Le moteur qui sert réellement sur :8080 correspond-il au LLM demandé ?
+// Sert à ne JAMAIS relancer un modèle déjà chargé (ou en cours de chargement),
+// et à relancer franchement quand c'est l'autre (c'est tout le sens du select).
+function gabrielEngineMatches(target, engine, model) {
+  const e = String(engine || '');
+  const m = String(model || '');
+  if (target === 'qwen4') return /qwen4/i.test(e) || /qwen4/i.test(m);
+  // Basalt : service=basalt ; alias modèle « qwen3.8 » (le nom du pack Flash-Next).
+  return /basalt/i.test(e) || /flash/i.test(m) || /qwen3[._]?8/i.test(m);
+}
+
+// ─── Choix du LLM de la carte PC Louis (.206) — même principe (10/12/2026) ────
+// Entrée machine unique : ~/script/start-default-llm.sh <mode> sur le .206.
+//   qwen4    (défaut) : Qwen4-35B-A3B UD-Q4_K_XL servi par NInfer-all, 256k, KV rk4v4
+//   qwen4max          : même modèle, quantification supérieure, 256k (script dédié)
+const LOUIS_LLM_CHOICES = {
+  qwen4: {
+    mode: 'qwen4', label: 'Qwen4 35B · UD-Q4_K_XL (défaut, NInfer)',
+    match: /qwen4/i, eta: 'chargement NInfer ~65 s',
+  },
+  qwen4max: {
+    mode: 'qwen4-max', label: 'Qwen4 35B · quantification supérieure (256k)',
+    // Alias distinct obligatoire (sinon impossible de savoir laquelle des deux
+    // quantifications sert) — sinon on considère que ce n'est pas la bonne.
+    match: /qwen4[-_ ]?(q5|max|hi)/i, eta: 'chargement ~2-4 min',
+  },
+};
+
+function louisLlmChoice(v) {
+  const s = String(v == null ? '' : v).trim().toLowerCase();
+  if (/max|q5|hi/.test(s)) return 'qwen4max';
+  return 'qwen4';
+}
+
+// Id du modèle servi sur un nœud OpenAI-compatible (null si muet).
+function servedModelAt(host, port) {
+  return new Promise((resolve) => {
+    httpGetJson(host, port, '/v1/models', 3000, (err, data) => {
+      if (err || !data) return resolve(null);
+      const items = data.data || data.models || [];
+      const first = Array.isArray(items) ? items[0] : null;
+      const id = first && (first.id || first.name);
+      resolve(id ? String(id) : null);
+    });
+  });
+}
+
 // ─── Kill LLM sur un PC — logique commune aux actions kill_llm et stop_task_soft.
 // Retourne le payload { ok, state?, result?, error? } à renvoyer au client.
 async function killLlmOnPc(pc) {
@@ -3165,10 +3278,15 @@ async function killLlmOnPc(pc) {
       }
       return r;
     }
-    // Pop OS : deux moteurs possibles, un seul à la fois. stop-strata.sh gère Strata
-    // (serve/server.py + engine/strata) ; pkill -x llama-server gère llama.cpp.
-    // ⛔ jamais 'pkill -f llama' : les chemins des builds nvcc contiennent 'llama.cpp'.
-    const stopCmd = t.ssh + " '~/script/stop-strata.sh >/tmp/stop-strata-dashboard.log 2>&1; pkill -x llama-server 2>/dev/null; echo OK'";
+    // Pop OS : trois moteurs possibles, un seul sert :8080 — Strata (serve/server.py),
+    // llama.cpp (llama-server = Qwen4), Basalt (bin/basalt = Flash-Next). On tue le
+    // PROPRIÉTAIRE DU PORT d'abord (ss), puis par nom EXACT : ⛔ jamais 'pkill -f llama'
+    // (les chemins des builds nvcc contiennent 'llama.cpp'). Sans `pkill -x basalt`,
+    // « Arrêter le LLM » laissait Flash-Next vivant (corrigé le 10/12/2026).
+    const stopCmd = t.ssh + " 'for pid in $(ss -lptnH \"sport = :8080\" 2>/dev/null | grep -o \"pid=[0-9]*\" | cut -d= -f2 | sort -u); do kill $pid 2>/dev/null; done"
+      + "; ~/script/stop-strata.sh >/tmp/stop-strata-dashboard.log 2>&1"
+      + "; pkill -x llama-server 2>/dev/null; pkill -x basalt 2>/dev/null"
+      + "; for pid in $(pgrep -f \"bin/basalt\"); do kill $pid 2>/dev/null; done; echo OK'";
     spawnDetached(stopCmd);   // détaché : stop-strata.sh attend la VRAM jusqu'à 60 s
     // Retour HONNÊTE : la commande qui répond OK ne prouve rien. On interroge le port
     // jusqu'à ce qu'il se taise, et on ne dit « Arrêté » que là.
@@ -3211,6 +3329,8 @@ async function killLlmOnPc(pc) {
 app.post('/api/pc-action', async (req, res) => {
   try {
     const { pc, action, enabled } = req.body;
+    // `engine` = valeur du select « LLM » de la carte PC Gabriel (qwen4 | flashnext).
+    const engineChoice = (req.body && req.body.engine) ? String(req.body.engine) : null;
     
     if (action === 'set_auto_kill') {
       // Just toggle a local flag file on the target
@@ -3337,34 +3457,84 @@ app.post('/api/pc-action', async (req, res) => {
       return res.json(action === 'start_basalt' ? await startBasaltOnPc() : await stopBasaltOnPc());
     }
 
+    if (action === 'start_qwen4') {
+      // Bouton « Lancer Qwen4 » (07/12/2026) : Qwen4-35B-A3B UD-Q4_K_XL sur le .224,
+      // via llama.cpp-qwen4exp — le lanceur ~/script/start-qwen4-8080.sh arrête le
+      // moteur en place (Basalt/Flash-Next) lui-même. Choix du LLM = ce bouton vs
+      // « Lancer Basalt » (start-basalt-8080.sh tue llama-server depuis le patch
+      // 07/12 pour que le retour Flash Next fonctionne aussi).
+      if (pc !== 'gabriel') {
+        return res.status(400).json({ ok: false, error: 'Qwen4 n est installe que sur le PC Gabriel (.224)' });
+      }
+      const gt = resolveGabrielTarget(true);
+      if (!gt) {
+        return res.json({ ok: false, error: 'SSH injoignable sur 192.168.3.224 (ni Gabriel@ ni gab@) — PC eteint, ou sshd absent sur cet OS.' });
+      }
+      if (gt.os !== 'linux') {
+        return res.json({ ok: false, error: 'Qwen4 n est installe que sur la partition Pop OS du .224 — booter Pop OS, ou utiliser les boutons Basalt sous Windows.' });
+      }
+      // Deja Qwen4 au service ? Ne jamais relancer par-dessus un modèle chargé.
+      try {
+        const m = await fetch('http://192.168.3.224:8080/v1/models', { signal: AbortSignal.timeout(2500) });
+        if (m.ok) {
+          const mj = await m.json();
+          const blob = JSON.stringify(mj).slice(0, 3000);
+          if (/qwen4/i.test(blob)) {
+            const id = String((mj.data && mj.data[0] && mj.data[0].id) || 'qwen4');
+            return res.json({ ok: true, state: 'running', result: 'Qwen4 est deja en service sur :8080 (' + id + ') — rien a relancer' });
+          }
+        }
+      } catch (e) { /* pas de serveur qui répond : on lance */ }
+      startLlama224Window(240000);
+      const launchCmd = gt.ssh + " 'nohup ~/script/start-qwen4-8080.sh >/tmp/start-qwen4-dashboard.log 2>&1 & echo OK'";
+      try {
+        spawnDetached(launchCmd);
+      } catch (e) {
+        clearLlama224Window();
+        return res.json({ ok: false, error: 'Lancement impossible : ' + e.message });
+      }
+      return res.json({ ok: true, state: 'starting', result: 'Demarrage Qwen4 lance (arrete Basalt/Flash-Next, charge llama.cpp 2 GPU — ~1-2 min) — la carte suit toute seule' });
+    }
+
     if (action === 'start_llm') {
       if (pc === 'gabriel') {
         // Dual-boot : compte + commandes selon l'OS réel (Gabriel@/Windows,
         // gab@/Pop OS). L'ancien code supposait Linux et échouait sous Windows.
         const gt = resolveGabrielTarget(true);
         if (!gt) {
-          return res.json({ ok: false, error: 'SSH injoignable sur 192.168.3.224 (ni Gabriel@ ni gab@) — PC éteint, ou sshd absent sur cet OS.' });
+          return res.json({ ok: false, error: 'SSH injoignable sur 192.168.3.224 (ni Gabriel@ ni gab@) — PC eteint, ou sshd absent sur cet OS.' });
         }
-        // Déjà chargé ? /health 200 = modèle prêt : ne jamais relancer par-dessus.
-        const pre = await probeLlama224Async(true);
-        if (pre && pre.health === true) {
-          return res.json({ ok: true, state: 'running', result: 'LLM deja en service sur 192.168.3.224 — rien a relancer' });
+        // LLM choisi dans le select de la carte (10/12/2026). Défaut = qwen4.
+        const target = gabrielLlmChoice(engineChoice);
+        const spec = GABRIEL_LLM_CHOICES[target];
+        // Qui sert déjà ? On ne relance QUE si ce n'est pas le modèle demandé —
+        // et jamais pendant son chargement (Basalt = 6 min, le relancer serait rageant).
+        const st = await gabrielServingState();
+        if (st.serving && gabrielEngineMatches(target, st.engine, st.model)) {
+          const who = st.model || st.engine || 'modele inconnu';
+          if (!st.loaded) {
+            return res.json({ ok: true, state: 'starting', engine: target,
+              result: spec.label + ' est en cours de chargement sur :8080 (' + who + ') — la carte suit, rien a relancer' });
+          }
+          return res.json({ ok: true, state: 'running', engine: target,
+            result: spec.label + ' est deja en service sur :8080 (' + who + ') — rien a relancer' });
         }
+        const switching = st.serving
+          ? ' — arrete le moteur en place (' + (st.model || st.engine || 'inconnu') + ')' : '';
         if (gt.os === 'windows') {
-          // Moteur : celui que demande le client, sinon le dernier détecté,
-          // sinon BASALT (défaut depuis le 04/12/2026 — Strata est RETIRÉ : même
-          // cerveau mais 2x plus lent, cf. vault ia-locale/Basalt_Qwen3.8_Flash_Next).
-          const reqEngine = (req.body && req.body.engine) ? String(req.body.engine).toLowerCase() : null;
-          const engine = reqEngine || (OCC.engines.gabriel && OCC.engines.gabriel.engine) || 'basalt';
+          if (target === 'qwen4') {
+            return res.json({ ok: false, error: 'Qwen4 n est installe que sur la partition Pop OS du .224 — booter Pop OS, ou choisir Flash-Next (Basalt) dans le select.' });
+          }
+          // Windows : seul Basalt est disponible (script .bat dédié).
           let out = '';
           try {
-            out = runGabrielPs(REMOTE.windowsStartScript(engine), 20000);
+            out = runGabrielPs(REMOTE.windowsStartScript('basalt'), 20000);
           } catch (e) {
             return res.json({ ok: false, error: 'Demarrage Windows : ' + String(e.message || e).split('\n')[0].slice(0, 160) });
           }
-          const launched = REMOTE.windowsStartResult(engine, out);
+          const launched = REMOTE.windowsStartResult('basalt', out);
           if (!launched.ok) return res.json(launched);
-          startLlama224Window(240000);   // Strata/Basalt : 1-2 min de chargement
+          startLlama224Window(240000);   // Basalt : 1-2 min de chargement
           let waitOut = '';
           try {
             waitOut = runGabrielPs(REMOTE.windowsWaitScript(8080, 30), 50000);
@@ -3375,17 +3545,58 @@ app.post('/api/pc-action', async (req, res) => {
           if (w.state === 'running') clearLlama224Window();
           return res.json(Object.assign({}, launched, w));
         }
-        // Pop OS : lancement détaché + fenêtre de démarrage (Strata 66-120 s).
-        startLlama224Window(180000);
-        const launchCmd = gt.ssh + " 'nohup ~/script/start-default-llm.sh >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
+        // Pop OS : UNE seule entrée machine, ~/script/start-default-llm.sh <mode>.
+        // Le script arrête lui-même le moteur en place (port 8080 exclusif) et attend
+        // que le modèle réponde — d'où le nohup détaché.
+        startLlama224Window(target === 'qwen4' ? 300000 : 480000);
+        const launchCmd = gt.ssh + " 'nohup ~/script/start-default-llm.sh " + spec.mode +
+          " >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
         try {
           spawnDetached(launchCmd);
         } catch (e) {
           clearLlama224Window();
           return res.json({ ok: false, error: 'Lancement impossible : ' + e.message });
         }
-        return res.json({ ok: true, state: 'starting', result: 'Demarrage lance (moteur par defaut : Basalt, alias qwen3.8 — 3-4 min de chargement des 77,5 GiB) — l etat se rafraichit tout seul' });
+        return res.json({ ok: true, state: 'starting', engine: target,
+          result: 'Demarrage ' + spec.label + ' lance' + switching + ' — ' + spec.eta + ' ; l etat se rafraichit tout seul' });
       }
+      // ─── PC Louis : select Qwen4 défaut / quantification supérieure ───────
+      if (pc === 'louis') {
+        const target = louisLlmChoice(engineChoice);
+        const spec = LOUIS_LLM_CHOICES[target];
+        const sshL = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 gab@192.168.3.206';
+        const cur = await servedModelAt('192.168.3.206', 8080);
+        if (cur && spec.match.test(cur)) {
+          return res.json({ ok: true, state: 'running', engine: target,
+            result: spec.label + ' est deja en service sur :8080 (' + cur + ') — rien a relancer' });
+        }
+        const switching = cur ? ' — arrete le moteur en place (' + cur + ')' : '';
+        // Garde-fou : ne JAMAIS lancer un mode absent du script — son `case *)`
+        // retomberait sur un autre modèle sans le dire.
+        if (spec.mode !== 'qwen4') {
+          let known = '';
+          try {
+            known = execSync(sshL + " 'grep -c \"^  " + spec.mode + ")\" ~/script/start-default-llm.sh'", { timeout: 15000 }).toString().trim();
+          } catch (e) { known = '0'; }
+          if (String(known) === '0') {
+            return res.json({ ok: false, error: 'Le mode « ' + spec.mode + ' » n existe pas encore dans ~/script/start-default-llm.sh sur le .206 — option pas encore installee.' });
+          }
+        }
+        const launchCmd = sshL + " 'nohup ~/script/start-default-llm.sh " + spec.mode +
+          " >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
+        try {
+          execSync(launchCmd, { timeout: 20000 });
+        } catch (e) {
+          return res.json({ ok: false, error: 'SSH injoignable sur louis (' + String(e.message || e).split('\n')[0].slice(0, 120) + ') — lancement impossible' });
+        }
+        // Confirmation honnête : /health 200 = prêt, process vivant = chargement.
+        const st = sshWaitLlmReady(sshL);
+        if (st === 'READY') return res.json({ ok: true, state: 'running', engine: target, result: spec.label + ' demarre — /health 200 sur louis:8080' });
+        if (st === 'LOADING') return res.json({ ok: true, state: 'starting', engine: target, result: 'Demarrage ' + spec.label + ' lance' + switching + ' — ' + spec.eta });
+        if (st.indexOf('SSH_ERROR') === 0) return res.json({ ok: false, error: 'SSH injoignable sur louis (' + st.slice(11) + ')' });
+        return res.json({ ok: false, error: "Le LLM n'a pas demarre sur louis (port 8080 muet) — voir /tmp/start-default-llm-dashboard.log sur .206." });
+      }
+
       let sshPrefix;
       // Script dans ~/script/ — nohup pour détacher du shell SSH (sinon tué à la fermeture)
       if (pc === 'marie') {

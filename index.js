@@ -970,6 +970,18 @@ function pcPayload(name) {
   });
 }
 
+// LLM réellement occupé selon la sonde d'occupation (plus fiable que le
+// collecteur SSH, parfois en retard) mais aucune tâche listée -> compléter
+// « inférence en cours ». Sinon la carte ment sur son activité (demande Gabriel
+// 11/12/2026 : savoir la tâche en cours sur la carte du PC de Gabriel, comme
+// sur la carte SkillORP).
+function completeLlmTaskPayload(p) {
+  if (p && p.llm_busy === 1 && (!Array.isArray(p.tasks_in_progress) || !p.tasks_in_progress.length)) {
+    p.tasks_in_progress = taskInProgressView([{ agent: 'llm', task: 'inférence en cours', started_at: null }]);
+  }
+  return p;
+}
+
 // Carte PC complète : métriques machine du collecteur + vérité du serveur LLM.
 // Le collecteur SSH ne connaît qu'un nom de binaire (llama-server) et peut se
 // tromper (« arrêté » alors que NInfer sert) ; la sonde HTTP et la ligne de
@@ -981,7 +993,7 @@ function pcPayload(name) {
 function pcCardPayload(name, done) {
   const answer = () => {
     const src = occCardLlmSources(name);
-    done(mergeCardLlm(pcPayload(name), src.node, src.proc));
+    done(completeLlmTaskPayload(mergeCardLlm(pcPayload(name), src.node, src.proc)));
   };
   if (OCC.cache) return answer();
   let answered = false;
@@ -1014,14 +1026,14 @@ app.get('/api/pc-marie', (req, res) => {
 app.get('/api/pc-boncoin', (req, res) => {
   const base = pcPayload('boncoin');
   const src = occCardLlmSources('boncoin');
-  if (src.node || src.proc) return res.json(mergeCardLlm(base, src.node, src.proc));
+  if (src.node || src.proc) return res.json(completeLlmTaskPayload(mergeCardLlm(base, src.node, src.proc)));
   // Pas encore de sonde en cache : on en lance une, bornée à 4 s (la carte ne
   // doit pas attendre plus ; le prochain poll aura la valeur).
   let answered = false;
   const answer = (node) => {
     if (answered) return;
     answered = true;
-    res.json(mergeCardLlm(base, node || null, src.proc));
+    res.json(completeLlmTaskPayload(mergeCardLlm(base, node || null, src.proc)));
   };
   const timer = setTimeout(() => answer(null), 4000);
   getOccupancy().then((p) => {
@@ -2924,6 +2936,10 @@ async function runBootJob(pc) {
         // « celui du select ». On compare l'ID SERVI à l'entrée choisie.
         const curS = await servedModelAt('192.168.3.249', 8080);
         if (!curS || !SKILLORP_LLM_CHOICES[job.engine].match.test(curS)) already = false;
+      } else if (pc === 'marie' && job.engine) {
+        // Idem : id + moteur (NInfer vs llama.cpp servent le même id sur Marie).
+        const curM = await servedModelInfoAt('192.168.3.57', 8080);
+        if (!marieServingMatches(MARIE_LLM_CHOICES[job.engine], curM)) already = false;
       }
     }
     if (already) {
@@ -2934,6 +2950,7 @@ async function runBootJob(pc) {
     }
     const mode = (pc === 'gabriel' && job.engine) ? (' ' + GABRIEL_LLM_CHOICES[job.engine].mode)
       : (pc === 'louis' && job.engine) ? (' ' + LOUIS_LLM_CHOICES[job.engine].mode)
+      : (pc === 'marie' && job.engine) ? (' ' + MARIE_LLM_CHOICES[job.engine].mode)
       : (pc === 'boncoin' && job.engine) ? (' ' + SKILLORP_LLM_CHOICES[job.engine].mode + ' ' + SKILLORP_LLM_CHOICES[job.engine].profil)
       : '';
     const launchCmd = t.ssh + " 'nohup ~/script/start-default-llm.sh" + mode + " >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
@@ -2979,9 +2996,10 @@ app.post('/api/pc-boot', (req, res) => {
   if (!BOOT_TARGETS[pc]) return res.status(400).json({ ok: false, error: 'PC inconnu' });
   const running = bootJobs[pc];
   if (running && !running.done) return res.json({ ok: true, already: true, job: bootPublic(running) });
-  // engine : le LLM choisi dans le select de la carte (.224 et .206)
+  // engine : le LLM choisi dans le select de la carte (.224, .206, .57, .249)
   const bootEngine = (pc === 'gabriel') ? gabrielLlmChoice((req.body || {}).engine)
     : (pc === 'louis') ? louisLlmChoice((req.body || {}).engine)
+    : (pc === 'marie') ? marieLlmChoice((req.body || {}).engine)
     : (pc === 'boncoin') ? skillorpLlmChoice((req.body || {}).engine)
     : null;
   bootJobs[pc] = { pc: pc, engine: bootEngine,
@@ -3275,6 +3293,47 @@ function louisLlmChoice(v) {
   return 'qwen4';
 }
 
+// ─── Choix du LLM de la carte PC Marie (.57) — 14/12/2026 ────────────────────
+// Entrée machine unique : ~/script/start-default-llm.sh <mode> sur le .57.
+//   ninfer   (défaut) : Qwen4-35B-A3B UD-Q3_K_XL 256k via NInfer (pipeline
+//                       stage-layers 20,20, KV rk4v4, MTP draft 2, vision) —
+//                       146 t/s court, 122 t/s à 108k (mesures du 04/12).
+//   qwen4             : MÊME modèle via llama.cpp b12977 (rollback mesuré :
+//                       117 t/s court, 77 t/s à 74k, 60 t/s à 142k).
+//   qwen              : Qwen3.8-27B UD-Q4_K_XL 256k + MTP + vision (llama.cpp).
+//   swift15           : Swift-1.5-Qwen3.8-27B IQ4_XS 256k + MTP + vision
+//                       (llama.cpp fork, ~40 t/s — ancien cerveau de Luna).
+// PIÈGE : ninfer et qwen4 servent le MÊME id « qwen4-35b-a3b » → impossible de
+// les distinguer par /v1/models seul. On lit le moteur dans les en-têtes
+// (X-NInfer-Version = NInfer ; sinon llama.cpp) via servedModelInfoAt().
+const MARIE_LLM_CHOICES = {
+  ninfer: {
+    mode: 'ninfer', engine: 'ninfer', match: /qwen4-35b-a3b/i,
+    label: 'Qwen4 35B-A3B Q3_K_XL (NInfer, défaut)', eta: 'chargement NInfer ~90-150 s',
+  },
+  qwen4: {
+    mode: 'qwen4', engine: 'llama', match: /qwen4-35b-a3b/i,
+    label: 'Qwen4 35B-A3B Q3_K_XL (llama.cpp, rollback)', eta: 'chargement llama.cpp ~60-90 s',
+  },
+  qwen: {
+    mode: 'qwen', engine: 'llama', match: /ud-q4_k_xl|qwen3[._]?8-27b-ud/i,
+    label: 'Qwen3.8 27B Q4_K_XL (vision, MTP)', eta: 'chargement llama.cpp ~60-90 s',
+  },
+  swift15: {
+    mode: 'iq4xs256k', engine: 'llama', match: /swift-1\.5|swift15/i,
+    label: 'Swift-1.5 27B IQ4_XS (vision, MTP)', eta: 'chargement llama.cpp ~60 s',
+  },
+};
+
+function marieLlmChoice(v) {
+  const s = String(v == null ? '' : v).trim().toLowerCase();
+  if (!s || /ninfer/.test(s)) return 'ninfer';
+  if (/swift/.test(s)) return 'swift15';
+  if (/qwen4|llama/.test(s)) return 'qwen4';
+  if (/qwen|27b|vision/.test(s)) return 'qwen';
+  return 'ninfer';
+}
+
 // ─── Choix du LLM de la carte PC SkillORP (.249) — 10/12/2026 ────────────────
 // Entrée machine unique : ~/script/start-default-llm.sh <mode> <profil>.
 //   unc     (défaut) : Qwen3.8-27B-Uncensored IQ4_XS, NInfer, 256k  — 27 t/s
@@ -3335,6 +3394,50 @@ function servedModelAt(host, port) {
       resolve(id ? String(id) : null);
     });
   });
+}
+
+// Id + MOTEUR réels sur un nœud (null si muet). Le moteur est lu dans les
+// en-têtes : NInfer envoie X-NInfer-Version, llama.cpp n'envoie rien (liste
+// « models »). Indispensable sur Marie où NInfer et llama.cpp servent tous deux
+// le même id « qwen4-35b-a3b » (sinon impossible de basculer de l'un à l'autre).
+function servedModelInfoAt(host, port) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    let req = null;
+    const timer = setTimeout(() => { if (req) req.destroy(); finish(null); }, 3000);
+    try {
+      req = require('http').get({ host: host, port: port, path: '/v1/models', method: 'GET' }, (res) => {
+        let body = '';
+        res.on('data', (c) => { body += c; });
+        res.on('end', () => {
+          clearTimeout(timer);
+          try {
+            const data = JSON.parse(body);
+            const items = data.data || data.models || [];
+            const first = Array.isArray(items) ? items[0] : null;
+            const id = first && (first.id || first.name);
+            const h = res.headers || {};
+            const engine = (h['x-ninfer-version'] || h['x-infer-version']) ? 'ninfer'
+              : data.models ? 'llama'
+              : /basalt/i.test(String(first && first.owned_by || '')) ? 'basalt'
+              : 'llama';
+            finish(id ? { id: String(id), engine } : null);
+          } catch (e) { finish(null); }
+        });
+        res.on('error', () => { clearTimeout(timer); finish(null); });
+      });
+      req.on('error', () => { clearTimeout(timer); finish(null); });
+    } catch (e) { clearTimeout(timer); finish(null); }
+  });
+}
+
+// Le LLM servi correspond-il au choix du select de la carte Marie ?
+function marieServingMatches(spec, info) {
+  if (!info || !info.id || !spec) return false;
+  if (!spec.match.test(info.id)) return false;
+  if (spec.engine && info.engine !== spec.engine) return false;
+  return true;
 }
 
 // ─── Kill LLM sur un PC — logique commune aux actions kill_llm et stop_task_soft.
@@ -3710,6 +3813,56 @@ app.post('/api/pc-action', async (req, res) => {
         }
         if (st.indexOf('SSH_ERROR') === 0) return res.json({ ok: false, error: 'SSH injoignable sur louis (' + st.slice(11) + ')' });
         return res.json({ ok: false, error: "Le LLM n'a pas demarre sur louis (port 8080 muet) — voir /tmp/start-default-llm-dashboard.log sur .206." });
+      }
+
+      // ─── PC Marie : select Qwen4 NInfer (défaut) / llama.cpp / Qwen3.8 / Swift-1.5 ──
+      if (pc === 'marie') {
+        const target = marieLlmChoice(engineChoice);
+        const spec = MARIE_LLM_CHOICES[target];
+        const sshM = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 -i /root/.ssh/id_ed25519_marie gab@192.168.3.57';
+        const cur = await servedModelInfoAt('192.168.3.57', 8080);
+        if (marieServingMatches(spec, cur)) {
+          return res.json({ ok: true, state: 'running', engine: target,
+            result: spec.label + ' est deja en service sur :8080 (' + cur.engine + ' · ' + cur.id + ') — rien a relancer' });
+        }
+        const switching = cur
+          ? ' — arrete le moteur en place (' + cur.engine + ' · ' + cur.id + ')' : '';
+        // Garde-fou : ne JAMAIS lancer un mode absent du script — son `case *)`
+        // retomberait sur un autre modèle sans le dire.
+        let known = '';
+        try {
+          known = execSync(sshM + " 'grep -qE \"^  ([a-z0-9|_-]*\\\\|)?" + spec.mode + "(\\)|\\\\|)\" ~/script/start-default-llm.sh && echo 1 || echo 0'", { timeout: 15000 }).toString().trim();
+        } catch (e) { known = '0'; }
+        if (known !== '1') {
+          return res.json({ ok: false, error: 'Le mode « ' + spec.mode + ' » n existe pas dans ~/script/start-default-llm.sh sur le .57 — option pas installee.' });
+        }
+        const launchCmd = sshM + " 'nohup ~/script/start-default-llm.sh " + spec.mode +
+          " >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
+        try {
+          execSync(launchCmd, { timeout: 20000 });
+        } catch (e) {
+          return res.json({ ok: false, error: 'SSH injoignable sur marie (' + String(e.message || e).split('\\n')[0].slice(0, 120) + ') — lancement impossible' });
+        }
+        // Confirmation HONNÊTE : on attend que /v1/models annonce l'id ET le moteur
+        // demandés (NInfer ~90-150 s, llama.cpp ~60-90 s). Sinon « en cours » : la
+        // carte se rafraîchit toute seule.
+        let now = null;
+        for (let i = 0; i < 12; i++) {
+          await sleepMs(5000);
+          now = await servedModelInfoAt('192.168.3.57', 8080);
+          if (marieServingMatches(spec, now)) break;
+        }
+        if (marieServingMatches(spec, now)) {
+          return res.json({ ok: true, state: 'running', engine: target,
+            result: spec.label + ' en service sur :8080 (' + now.engine + ' · ' + now.id + ')' });
+        }
+        const st = sshWaitLlmReady(sshM);
+        if (st === 'LOADING' || (st !== 'SSH_ERROR' && now)) {
+          return res.json({ ok: true, state: 'starting', engine: target,
+            result: 'Demarrage ' + spec.label + ' lance' + switching + ' — ' + spec.eta + ' (modele pas encore annonce)' });
+        }
+        if (st.indexOf('SSH_ERROR') === 0) return res.json({ ok: false, error: 'SSH injoignable sur marie (' + st.slice(11) + ')' });
+        return res.json({ ok: false, error: "Le LLM n'a pas demarre sur marie (port 8080 muet) — voir /tmp/start-default-llm-dashboard.log sur .57." });
       }
 
       // ─── PC SkillORP (.249) : select 3 LLM (Uncensored / Qwen4 IQ1_S / Bonsai 9B) ──

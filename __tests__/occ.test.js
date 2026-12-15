@@ -157,6 +157,13 @@ describe('occQuantFromMetaFtype / occPickQuant — meta.ftype (/v1/models)', () 
     expect(occPickQuant(null, 'modele-q8_0.ninfer', 'bf16+gguf_iq4_xs')).toBe('IQ4_XS');
   });
 
+  it('NInfer Qwen4 UD-Q4_K_M : q4km dans l alias/artefact prime sur la table n-grammes iq4_xs', () => {
+    expect(occPickQuant({ build_info: 'ninfer 2026-12-04' },
+      'qwen4-35b-a3b-q4km', NINFER_FTYPE)).toBe('Q4_K_M');
+    expect(occPickQuant({ model_path: '/home/gab/ninfer/models/qwen4-q4km.ninfer' },
+      'qwen4-35b-a3b-q4km', NINFER_FTYPE)).toBe('Q4_K_M');
+  });
+
   it('llama.cpp normal : model_ftype de /props prime sur meta.ftype', () => {
     expect(occQuantFromMetaFtype('Q4_K - Medium')).toBe('Q4_K_M');
     expect(occPickQuant({ model_ftype: 'Q4_K - Medium' }, 'x.gguf', 'bf16+gguf_q8_0')).toBe('Q4_K_M');

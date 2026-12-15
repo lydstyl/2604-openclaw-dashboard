@@ -3235,30 +3235,51 @@ function runRemoteCheck(ssh, script, timeoutMs) {
 }
 
 // ─── Choix du LLM de la carte PC Gabriel (select du dashboard, 10/12/2026) ────
-// Deux offres seulement, une seule entrée machine : ~/script/start-default-llm.sh <mode>
-//   qwen4     (défaut) : Qwen4-35B-A3B UD-Q4_K_XL, llama.cpp 2 GPU, ctx 262144, vision+MTP
-//   flashnext          : Qwen3.8-Flash-Next 177B UD-Q4_K_XL (moteur Basalt), 1 GPU 5080
+// Trois offres, une seule entrée machine : ~/script/start-default-llm.sh <mode>
+//   q4km      (défaut, 15/12/2026) : Qwen4-35B-A3B UD-Q4_K_M, NInfer-all, 2 GPU,
+//                                    3 slots x 256k (KV rk4v4) — même config que Marie.
+//                                    Alias servi : qwen4-35b-a3b-q4km
+//   qwen4                          : Qwen4-35B-A3B UD-Q3_K_XL, llama.cpp 2 GPU,
+//                                    1 slot 262144, vision+MTP (rollback mesuré)
+//   flashnext                      : Qwen3.8-Flash-Next 177B UD-Q4_K_XL (Basalt), 1 GPU 5080
 // Ajouter un LLM plus tard = une entrée ici + un <option> dans le select de la carte.
 const GABRIEL_LLM_CHOICES = {
-  qwen4: { mode: 'qwen4', label: 'Qwen4 35B-A3B', eta: 'chargement llama.cpp 2 GPU, ~1-2 min' },
-  flashnext: { mode: 'basalt', label: 'Flash-Next 177B (Basalt)', eta: 'chargement du pack 77,5 GiB, ~3-4 min' },
+  q4km: {
+    mode: 'q4km', engine: 'ninfer', match: /q4km|q4_k_m/i,
+    label: 'Qwen4 35B-A3B UD-Q4_K_M (NInfer, 3×256k)',
+    eta: 'chargement NInfer ~50-90 s',
+  },
+  qwen4: {
+    mode: 'qwen4', engine: 'llama', match: /^qwen4-35b-a3b$/i,
+    label: 'Qwen4 35B-A3B Q3_K_XL (llama.cpp, rollback)',
+    eta: 'chargement llama.cpp 2 GPU, ~1-2 min',
+  },
+  flashnext: {
+    mode: 'basalt', engine: 'basalt', match: /qwen3[._]?8|flash/i,
+    label: 'Flash-Next 177B (Basalt)',
+    eta: 'chargement du pack 77,5 GiB, ~3-4 min',
+  },
 };
 
-// Normalise la valeur du select : tout ce qui ressemble à Basalt/Flash-Next → flashnext,
-// tout le reste (valeur absente, inconnue) → qwen4, le défaut de la machine.
+// Normalise la valeur du select : Basalt/Flash-Next → flashnext, Q4_K_M → q4km,
+// tout le reste (valeur absente, inconnue) → q4km, le défaut de la machine.
 function gabrielLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
   if (/basalt|flash[-_ ]?next/.test(s)) return 'flashnext';
-  return 'qwen4';
+  if (/q4km|q4_k_m|q4-k-m|ninfer/.test(s)) return 'q4km';
+  return 'q4km';
 }
 
 // Le moteur qui sert réellement sur :8080 correspond-il au LLM demandé ?
 // Sert à ne JAMAIS relancer un modèle déjà chargé (ou en cours de chargement),
 // et à relancer franchement quand c'est l'autre (c'est tout le sens du select).
+// PIÈGE : le q4km (alias qwen4-35b-a3b-q4km) CONTIENT « qwen4 » → un simple
+// /qwen4/i ferait passer le Q4_K_M pour du Q3_K_XL et « déjà en service ».
 function gabrielEngineMatches(target, engine, model) {
   const e = String(engine || '');
   const m = String(model || '');
-  if (target === 'qwen4') return /qwen4/i.test(e) || /qwen4/i.test(m);
+  if (target === 'q4km') return /q4km|q4_k_m/i.test(m);
+  if (target === 'qwen4') return /qwen4/i.test(m) && !/q4km|q4_k_m/i.test(m);
   // Basalt : service=basalt ; alias modèle « qwen3.8 » (le nom du pack Flash-Next).
   return /basalt/i.test(e) || /flash/i.test(m) || /qwen3[._]?8/i.test(m);
 }
@@ -3274,10 +3295,17 @@ function gabrielEngineMatches(target, engine, model) {
 //              quantification de poids supérieure : aucun Q5/Q6 de Qwen4 n'est sur
 //              le disque (Q5_K_M = 27 Go de plus, impossible avec 31 Go de RAM).
 const LOUIS_LLM_CHOICES = {
+  // 14/12/2026 : UD-Q4_K_M NInfer (3 slots x 256k) devient le DÉFAUT sur Louis,
+  // même config que Marie (2x RTX 5060 Ti 16 Go) : 99,6 t/s seul, 67 t/s/slot à 3.
+  q4km: {
+    mode: 'q4km', engine: 'ninfer', match: /q4km|q4_k_m/i,
+    label: 'Qwen4 35B-A3B UD-Q4_K_M (NInfer, 3×256k)',
+    eta: 'chargement NInfer ~50 s',
+  },
   qwen4: {
-    mode: 'qwen4', label: 'Qwen4 35B · UD-Q4_K_XL (défaut, NInfer, KV 4 bits)',
-    // Alias servi par le défaut (NInfer).
-    match: /qwen4-35b-a3b/i, eta: 'chargement NInfer ~65 s',
+    mode: 'qwen4', label: 'Qwen4 35B · UD-Q4_K_XL (NInfer, 256k)',
+    // Id exact servi par le lanceur qwen4 (le q4km a son propre id, -q4km).
+    match: /^qwen4-35b-a3b$/i, eta: 'chargement NInfer ~65 s',
   },
   qwen4max: {
     mode: 'qwen4-max', label: 'Qwen4 35B · KV 8 bits (llama.cpp, 256k)',
@@ -3289,8 +3317,10 @@ const LOUIS_LLM_CHOICES = {
 
 function louisLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
+  if (/q4km|q4_k_m|q4-k-m/.test(s)) return 'q4km';
   if (/max|q5|hi|kv8/.test(s)) return 'qwen4max';
-  return 'qwen4';
+  if (/qwen4|qkxl/.test(s)) return 'qwen4';
+  return 'q4km';
 }
 
 // ─── Choix du LLM de la carte PC Marie (.57) — 14/12/2026 ────────────────────
@@ -3308,8 +3338,19 @@ function louisLlmChoice(v) {
 // (X-NInfer-Version = NInfer ; sinon llama.cpp) via servedModelInfoAt().
 const MARIE_LLM_CHOICES = {
   ninfer: {
-    mode: 'ninfer', engine: 'ninfer', match: /qwen4-35b-a3b/i,
+    mode: 'ninfer', engine: 'ninfer', match: /^qwen4-35b-a3b$/i,
     label: 'Qwen4 35B-A3B Q3_K_XL (NInfer, défaut)', eta: 'chargement NInfer ~90-150 s',
+  },
+  // 14/12/2026 — deux quants à 256k sous NInfer (même table ngram IQ4_NL, KV rk4v4).
+  // iq3xxs : IQ3_XXS Uncensored (16,1 Go), 6 slots, vision — 119 t/s seul, 50 t/s/slot à 6.
+  iq3xxs: {
+    mode: 'iq3xxs', engine: 'ninfer', match: /iq3xxs|iq3_xxs/i,
+    label: 'Qwen4 35B-A3B IQ3_XXS unc (NInfer, 6×256k)', eta: 'chargement NInfer ~25-40 s',
+  },
+  // q4km : UD-Q4_K_M (23,1 Go .ninfer), 3 slots max (4 = OOM), sans vision — 99,6 t/s seul.
+  q4km: {
+    mode: 'q4km', engine: 'ninfer', match: /q4km|q4_k_m/i,
+    label: 'Qwen4 35B-A3B UD-Q4_K_M (NInfer, 3×256k)', eta: 'chargement NInfer ~50 s',
   },
   qwen4: {
     mode: 'qwen4', engine: 'llama', match: /qwen4-35b-a3b/i,
@@ -3327,6 +3368,8 @@ const MARIE_LLM_CHOICES = {
 
 function marieLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
+  if (/iq3|xxs/.test(s)) return 'iq3xxs';
+  if (/q4km|q4_k_m|q4-k-m/.test(s)) return 'q4km';
   if (!s || /ninfer/.test(s)) return 'ninfer';
   if (/swift/.test(s)) return 'swift15';
   if (/qwen4|llama/.test(s)) return 'qwen4';
@@ -3715,6 +3758,11 @@ app.post('/api/pc-action', async (req, res) => {
         const switching = st.serving
           ? ' — arrete le moteur en place (' + (st.model || st.engine || 'inconnu') + ')' : '';
         if (gt.os === 'windows') {
+          // Le Q4_K_M NInfer n'existe que sous Pop OS (.224) : un repli silencieux
+          // sur Basalt lancerait un autre modèle que celui demandé.
+          if (target === 'q4km') {
+            return res.json({ ok: false, error: 'Qwen4 Q4_K_M (NInfer) est installe sous Pop OS sur le .224 — le lancement Windows n existe pas. Demarre Pop OS ou choisis Qwen4/Flash-Next (Windows).' });
+          }
           // Les DEUX LLM existent aussi sous Windows (raccourcis du Bureau, relevés le
           // 10/12/2026) : qwen4 → C:\llm\qwen4\start-qwen4.bat (llama-server, alias
           // qwen4-35b-a3b) ; flashnext → C:\llm\basalt-run\start-basalt.bat (alias
@@ -3752,7 +3800,7 @@ app.post('/api/pc-action', async (req, res) => {
         // Pop OS : UNE seule entrée machine, ~/script/start-default-llm.sh <mode>.
         // Le script arrête lui-même le moteur en place (port 8080 exclusif) et attend
         // que le modèle réponde — d'où le nohup détaché.
-        startLlama224Window(target === 'qwen4' ? 300000 : 480000);
+        startLlama224Window(target === 'flashnext' ? 480000 : 300000);
         const launchCmd = gt.ssh + " 'nohup ~/script/start-default-llm.sh " + spec.mode +
           " >/tmp/start-default-llm-dashboard.log 2>&1 & echo OK'";
         try {

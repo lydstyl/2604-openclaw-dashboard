@@ -25,7 +25,7 @@ const { occSlotsStats, occPickModelName, occDetectEngine, occPickSlotCount, mode
         occBasaltConfigFields, occBasaltApply, occSplitProcOutput } = require('./lib/occ');
 const REMOTE = require('./lib/remote');
 const { mergeCardLlm } = require('./lib/pc-llm');
-const { activeTasksOnPc, taskSummary, taskInProgressView } = require('./lib/pc-tasks');
+const { activeTasksOnPc, taskSummary, taskInProgressView, tasksPerHourFromEvents } = require('./lib/pc-tasks');
 const { renderMoteursPage } = require('./lib/moteurs');
 
 
@@ -1961,36 +1961,59 @@ async function sampleLlmSpeed() {
 setInterval(sampleLlmSpeed, SPEED_SAMPLE_MS);
 setTimeout(sampleLlmSpeed, 30 * 1000);   // 1er passage 30 s après le démarrage
 
-// API: moyenne t/s sur 7 jours par nœud (source : data/llm-speed-history.json,
-// alimenté par sampleLlmSpeed — t/s RÉELS en génération, pas le bench statique).
+// API: vitesse t/s des 7 derniers jours par nœud — MÉDIANE (demande Gabriel
+// 16/12/2026 : « médiane de vitesse sur les sept derniers jours »). Source :
+// data/llm-speed-history.json (sampleLlmSpeed — t/s RÉELS en génération, pas le
+// bench statique). Repli si moins de 5 mesures sur 7 j : les 30 dernières mesures
+// (window_kind le marque). avg_tps conservé pour compatibilité front.
+const SPEED_MIN_SAMPLES = 5;
+const SPEED_FALLBACK_MAX = 30;
 app.get('/api/llm-speed-7d', (req, res) => {
   try {
     const hist = loadSpeedHistory();
-    const cutoff = Date.now() - 7 * 24 * 3600 * 1000;
+    const now = Date.now();
+    const cutoff = now - 7 * 24 * 3600 * 1000;
+    // Regrouper par nœud : all = toutes les mesures (ordre chronologique),
+    // recent = celles de la fenêtre 7 j.
     const byNode = {};
-    let n = 0, sum = 0, firstTs = null, lastTs = null;
     (hist.samples || []).forEach((s) => {
-      if (!s || typeof s.tps !== 'number' || s.ts < cutoff) return;
-      const e = byNode[s.node] || (byNode[s.node] = { sum: 0, count: 0, last_ts: null });
-      e.sum += s.tps; e.count += 1;
-      if (!e.last_ts || s.ts > e.last_ts) e.last_ts = s.ts;
-      n += 1; sum += s.tps;
-      if (!firstTs || s.ts < firstTs) firstTs = s.ts;
-      if (!lastTs || s.ts > lastTs) lastTs = s.ts;
+      if (!s || typeof s.tps !== 'number' || !(s.tps > 0)) return;
+      const e = byNode[s.node] || (byNode[s.node] = { all: [], recent: [] });
+      e.all.push(s);
+      if (s.ts >= cutoff) e.recent.push(s);
     });
+    const med = (vals) => {
+      const d = vals.slice().sort((a, b) => a - b);
+      return d.length % 2 ? d[(d.length - 1) / 2] : (d[d.length / 2 - 1] + d[d.length / 2]) / 2;
+    };
+    let firstTs = null, lastTs = null, nAll = 0, sumAll = 0;
     Object.keys(byNode).forEach((k) => {
+      const e = byNode[k];
+      let use = null, kind = null;
+      if (e.recent.length >= SPEED_MIN_SAMPLES) { use = e.recent; kind = '7j'; }
+      else if (e.all.length >= SPEED_MIN_SAMPLES) { use = e.all.slice(-SPEED_FALLBACK_MAX); kind = '30dernieres'; }
+      if (!use) { byNode[k] = { median_tps: null, avg_tps: null, samples: 0, window_kind: null, last_ts: null }; return; }
+      const vals = use.map((s) => s.tps);
+      const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+      const lastNodeTs = Math.max.apply(null, use.map((s) => s.ts));
       byNode[k] = {
-        avg_tps: Math.round((byNode[k].sum / byNode[k].count) * 10) / 10,
-        samples: byNode[k].count,
-        last_ts: new Date(byNode[k].last_ts).toISOString()
+        median_tps: Math.round(med(vals) * 10) / 10,
+        avg_tps: Math.round(avg * 10) / 10,
+        samples: use.length,
+        window_kind: kind,
+        last_ts: new Date(lastNodeTs).toISOString(),
       };
+      nAll += use.length; sumAll += vals.reduce((a, b) => a + b, 0);
+      const tsMin = Math.min.apply(null, use.map((s) => s.ts));
+      if (!firstTs || tsMin < firstTs) firstTs = tsMin;
+      if (!lastTs || lastNodeTs > lastTs) lastTs = lastNodeTs;
     });
     res.json({
       ok: true,
       window_days: 7,
       by_node: byNode,
-      overall: n > 0
-        ? { avg_tps: Math.round((sum / n) * 10) / 10, samples: n, first_ts: new Date(firstTs).toISOString(), last_ts: new Date(lastTs).toISOString() }
+      overall: nAll > 0
+        ? { samples: nAll, avg_tps: Math.round((sumAll / nAll) * 10) / 10, first_ts: new Date(firstTs).toISOString(), last_ts: new Date(lastTs).toISOString() }
         : null
     });
   } catch (e) {
@@ -1999,61 +2022,33 @@ app.get('/api/llm-speed-7d', (req, res) => {
 });
 
 // API: tâches/heure par PC — INDICATEUR DE VITESSE « nombre de tâches par heure »
-// (demande Gabriel 17/11/2026). Source de vérité : pc-task-history.json, écrit par
+// (demande Gabriel 17/11/2026, refait demande 16/12/2026 : vitesse calculée sur
+// les tâches RÉCENTES). Source de vérité : pc-task-history.json, écrit par
 // collect-pc-task-history.py (cron */15 min, déjà en place pour ce dashboard).
-// Méthode : 100 dernières tâches terminées (dur_s connu, fenêtre 30 j) → médiane de
-// durée → tâches/h = 60 min / médiane. Le détail du calcul (n, fenêtre, quartiles,
-// min/max) part dans le tooltip de survol de la jauge (côté frontend).
+// Méthode (lib/pc-tasks.js tasksPerHourFromEvents) : tâches des 7 derniers jours
+// → médiane de durée → tâches/h = 3600 / médiane. S il y a moins de 5 tâches sur
+// 7 j → repli sur les 30 dernières tâches (window_kind le marque). Le détail du
+// calcul (n, fenêtre, quartiles, min/max) part dans le tooltip de survol.
 app.get('/api/llm-tasks-per-hour', (req, res) => {
   try {
     const h = loadPcTaskHistory();
-    // Une médiane sur 1 ou 2 tâches n'est pas un débit : sous ce seuil la jauge reste
-    // en attente en affichant le compte (n/need). Remis à zéro à chaque bascule de
-    // moteur, l'historique doit donc se remplir tout seul avant d'afficher un chiffre.
-    const TPH_MIN_TASKS = 5;
-    // Max pour l'échelle des jauges : UNIQUEMENT les 3 agents qui ont une carte PC
-    // (marie=luna, louis=ron, gabriel=harry) — sinon un agent sans carte (ex. serveur
-    // hermione, 1 tâche de 1,4 min → 43 tâches/h) fausse l'échelle relative.
+    // Max pour l'échelle des jauges : UNIQUEMENT les agents qui ont une carte PC
+    // (marie=luna, louis=ron, gabriel=harry, boncoin=dobby) — sinon un agent sans
+    // carte (ex. serveur hermione) fausse l'échelle relative.
     const CARD_AGENTS = new Set(['luna', 'harry', 'ron', 'dobby']);
     const byAgent = {};
     let maxTph = 0;
     Object.keys(h.pcs).forEach((agent) => {
-      const evs = (h.pcs[agent].events_30d || [])
-        .filter(e => e.dur_s != null)
-        .sort((a, b) => new Date(b.start) - new Date(a.start));
-      const last100 = evs.slice(0, 100);
-      if (!last100.length) {
-        byAgent[agent] = { ok: false, n: 0, pending: true, need: TPH_MIN_TASKS };
-        return;
-      }
-      if (last100.length < TPH_MIN_TASKS) {
-        byAgent[agent] = { ok: false, pending: true, n: last100.length, need: TPH_MIN_TASKS };
-        return;
-      }
-      const durs = last100.map(e => e.dur_s).sort((a, b) => a - b);
-      const median = durs.length % 2
-        ? durs[(durs.length - 1) / 2]
-        : (durs[durs.length / 2 - 1] + durs[durs.length / 2]) / 2;
-      const q = (p) => durs[Math.min(durs.length - 1, Math.floor(p * durs.length))];
-      const tph = Math.round((3600 / median) * 10) / 10;
-      if (CARD_AGENTS.has(agent) && tph > maxTph) maxTph = tph;
-      byAgent[agent] = {
-        ok: true,
-        n: last100.length,
-        median_s: Math.round(median),
-        median_min: Math.round((median / 60) * 10) / 10,
-        p25_min: Math.round((q(0.25) / 60) * 10) / 10,
-        p75_min: Math.round((q(0.75) / 60) * 10) / 10,
-        min_min: Math.round((durs[0] / 60) * 10) / 10,
-        max_min: Math.round((durs[durs.length - 1] / 60) * 10) / 10,
-        tasks_per_hour: tph,
-        window: { from: last100[last100.length - 1].start, to: last100[0].start },
-      };
+      const r = tasksPerHourFromEvents(h.pcs[agent].events_30d || []);
+      if (r.ok && CARD_AGENTS.has(agent) && r.tasks_per_hour > maxTph) maxTph = r.tasks_per_hour;
+      byAgent[agent] = r;
     });
     res.json({
       ok: true,
       generated_at: h.generated_at,
       computed_at: h.computed_at,
+      window_days: 7,
+      fallback_max: 30,
       by_agent: byAgent,
       max_tasks_per_hour: maxTph,
     });

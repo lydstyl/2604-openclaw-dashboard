@@ -2,7 +2,7 @@
 // Règle : une tâche vivante hébergée par un PC interdit tout compte à rebours
 // d'extinction sur ce PC.
 import { describe, it, expect } from 'vitest';
-import { activeTasksOnPc, taskSummary, normAgent, taskInProgressView, POUR_IA_AGENT_PC_CARD } from '../lib/pc-tasks.js';
+import { activeTasksOnPc, taskSummary, normAgent, taskInProgressView, POUR_IA_AGENT_PC_CARD, tasksPerHourFromEvents, medianNum } from '../lib/pc-tasks.js';
 
 describe('normAgent', () => {
   it('retire .lock et normalise la casse', () => {
@@ -110,5 +110,78 @@ describe('taskInProgressView', () => {
     expect(taskInProgressView(null, now)).toEqual([]);
     expect(taskInProgressView([], now)).toEqual([]);
     expect(taskInProgressView([null, { agent: 'luna' }], now)).toHaveLength(1); // repli « tâche en cours »
+  });
+});
+
+// ── Vitesse tâches/heure depuis les tâches récentes (demande 16/12/2026) ──
+describe('medianNum', () => {
+  it('médiane impaire et paire', () => {
+    expect(medianNum([5, 1, 3]).median).toBe(3);
+    expect(medianNum([4, 1, 3, 2]).median).toBe(2.5);
+    expect(medianNum([])).toBeNull();
+  });
+});
+
+describe('tasksPerHourFromEvents', () => {
+  const day = 24 * 3600 * 1000;
+  const now = Date.now();
+  const ev = (daysAgo, durS) => ({ start: new Date(now - daysAgo * day).toISOString(), dur_s: durS });
+
+  it('fenêtre 7 j utilisée quand >= 5 tâches récentes', () => {
+    const evs = [ev(1, 600), ev(2, 900), ev(3, 300), ev(4, 1200), ev(6, 600), ev(20, 99999)];
+    const r = tasksPerHourFromEvents(evs, now);
+    expect(r.ok).toBe(true);
+    expect(r.window_kind).toBe('7j');
+    expect(r.n).toBe(5);                       // la tâche a 20 j est exclue
+    // durées fenêtrées triées : 300,600,600,900,1200 -> médiane 600 s -> 6 tâches/h
+    expect(r.median_s).toBe(600);
+    expect(r.tasks_per_hour).toBe(6);
+  });
+
+  it('repli 30 dernières tâches quand moins de 5 sur 7 j', () => {
+    const evs = [ev(1, 600), ev(2, 900), ev(10, 300), ev(15, 1200), ev(25, 600), ev(28, 900)];
+    const r = tasksPerHourFromEvents(evs, now);
+    expect(r.ok).toBe(true);
+    expect(r.window_kind).toBe('30dernieres');
+    expect(r.n).toBe(6);
+    // triées : 300,600,600,900,900,1200 -> médiane (600+900)/2 = 750 s -> 4.8 tph
+    expect(r.median_s).toBe(750);
+    expect(r.tasks_per_hour).toBe(4.8);
+  });
+
+  it('repli borné à 30 tâches', () => {
+    const evs = [];
+    for (let i = 0; i < 40; i++) evs.push(ev(8 + i * 0.5, 600));   // toutes hors 7 j
+    const r = tasksPerHourFromEvents(evs, now);
+    expect(r.ok).toBe(true);
+    expect(r.window_kind).toBe('30dernieres');
+    expect(r.n).toBe(30);
+  });
+
+  it('moins de 5 tâches même en repli → pending', () => {
+    const r = tasksPerHourFromEvents([ev(1, 600), ev(10, 900), ev(20, 300)], now);
+    expect(r.ok).toBe(false);
+    expect(r.pending).toBe(true);
+    expect(r.n).toBe(3);
+    expect(r.need).toBe(5);
+  });
+
+  it('aucune tâche → pending n=0', () => {
+    const r = tasksPerHourFromEvents([], now);
+    expect(r.ok).toBe(false);
+    expect(r.n).toBe(0);
+  });
+
+  it('tâches sans dur_s ignorées', () => {
+    const evs = [ev(1, 600), { start: new Date(now - day).toISOString(), dur_s: null }, ev(2, 600), ev(3, 600), ev(4, 600), ev(5, 600)];
+    const r = tasksPerHourFromEvents(evs, now);
+    expect(r.ok).toBe(true);
+    expect(r.n).toBe(5);
+  });
+
+  it('window.from = plus ancienne, window.to = plus récente', () => {
+    const evs = [ev(1, 600), ev(2, 600), ev(3, 600), ev(4, 600), ev(6, 600)];
+    const r = tasksPerHourFromEvents(evs, now);
+    expect(new Date(r.window.to).getTime()).toBeGreaterThan(new Date(r.window.from).getTime());
   });
 });

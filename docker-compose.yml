@@ -2,6 +2,8 @@ version: '3.8'
 
 services:
   openclaw-dash:
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     build: .
     container_name: openclaw-dash
     restart: unless-stopped

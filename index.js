@@ -3247,33 +3247,18 @@ function runRemoteCheck(ssh, script, timeoutMs) {
 //   qwen4                          : Qwen4-35B-A3B UD-Q3_K_XL, llama.cpp 2 GPU,
 //                                    1 slot 262144, vision+MTP (rollback mesuré)
 //   flashnext                      : Qwen3.8-Flash-Next 177B UD-Q4_K_XL (Basalt), 1 GPU 5080
-// Ajouter un LLM plus tard = une entrée ici + un <option> dans le select de la carte.
-const GABRIEL_LLM_CHOICES = {
-  q4km: {
-    mode: 'q4km', engine: 'ninfer', match: /q4km|q4_k_m/i,
-    label: 'Qwen4 35B-A3B UD-Q4_K_M (NInfer, 3×256k)',
-    eta: 'chargement NInfer ~50-90 s',
-  },
-  qwen4: {
-    mode: 'qwen4', engine: 'llama', match: /^qwen4-35b-a3b$/i,
-    label: 'Qwen4 35B-A3B Q3_K_XL (llama.cpp, rollback)',
-    eta: 'chargement llama.cpp 2 GPU, ~1-2 min',
-  },
-  flashnext: {
-    mode: 'basalt', engine: 'basalt', match: /qwen3[._]?8|flash/i,
-    label: 'Flash-Next 177B (Basalt)',
-    eta: 'chargement du pack 77,5 GiB, ~3-4 min',
-  },
-  // 23/12/2026 : Muse Glimmer 1.5 30B (Meta, Apache 2.0) — option de TEST sur
-  // le .224, même config que Louis : artefact NVFP4 WaveCut v4 (text+vision+
-  // DFlash2 intégrés, 19,3 Go) sur NInfer 2026-12-21.6, tensor-parallel 2 GPU
-  // (5060 Ti + 5080), 256k, KV mxfp8, 1 slot. Le défaut de la machine reste q4km.
-  glimmer: {
-    mode: 'glimmer', engine: 'ninfer', match: /glimmer|muse/i,
-    label: 'Muse Glimmer 1.5 30B · NVFP4 (NInfer TP, 256k, 1 slot)',
-    eta: 'chargement NInfer ~1-2 min',
-  },
-};
+// Ajouter un LLM = une entrée dans data/llm-registry.json + un <option> dans le select.
+
+// ─── Registre des LLM hors code : data/llm-registry.json ─────────────────────
+// Source unique des 4 tables *_LLM_CHOICES (Gabriel, Louis, Marie, SkillORP).
+// Ajouter/supprimer/modifier un LLM = éditer le JSON (match = regex en string,
+// recompilée en /i ici) puis `docker restart openclaw-dash`. Aucune de ces
+// tables n'est codée en dur dans index.js.
+const LLM_REGISTRY_FILE = path.join(DATA_DIR, 'llm-registry.json');
+const LLM_REGISTRY = JSON.parse(fs.readFileSync(LLM_REGISTRY_FILE, 'utf8'));
+for (const pc of Object.values(LLM_REGISTRY.pcs))
+  for (const c of Object.values(pc.choices)) c.match = new RegExp(c.match, 'i');
+const GABRIEL_LLM_CHOICES = LLM_REGISTRY.pcs.gabriel.choices;
 
 // Normalise la valeur du select : Basalt/Flash-Next → flashnext, Q4_K_M → q4km,
 // tout le reste (valeur absente, inconnue) → q4km, le défaut de la machine.
@@ -3312,37 +3297,7 @@ function gabrielEngineMatches(target, engine, model) {
 //              fidèle en KV, PLUS LENT en contexte profond. Ce n'est PAS une
 //              quantification de poids supérieure : aucun Q5/Q6 de Qwen4 n'est sur
 //              le disque (Q5_K_M = 27 Go de plus, impossible avec 31 Go de RAM).
-const LOUIS_LLM_CHOICES = {
-  // 14/12/2026 : UD-Q4_K_M NInfer (3 slots x 256k) devient le DÉFAUT sur Louis,
-  // même config que Marie (2x RTX 5060 Ti 16 Go) : 99,6 t/s seul, 67 t/s/slot à 3.
-  q4km: {
-    mode: 'q4km', engine: 'ninfer', match: /q4km|q4_k_m/i,
-    label: 'Qwen4 35B-A3B UD-Q4_K_M (NInfer, 3×256k)',
-    eta: 'chargement NInfer ~50 s',
-  },
-  qwen4: {
-    mode: 'qwen4', label: 'Qwen4 35B · UD-Q4_K_XL (NInfer, 256k)',
-    // Id exact servi par le lanceur qwen4 (le q4km a son propre id, -q4km).
-    match: /^qwen4-35b-a3b$/i, eta: 'chargement NInfer ~65 s',
-  },
-  qwen4max: {
-    mode: 'qwen4-max', label: 'Qwen4 35B · KV 8 bits (llama.cpp, 256k)',
-    // Alias DISTINCT (qwen4-35b-max) : sans ça impossible de savoir laquelle des deux
-    // configs sert — le défaut renvoie qwen4-35b-a3b.
-    match: /qwen4-35b-max|qwen4-max|q5/i, eta: 'chargement ~15-60 s',
-  },
-  // 21/12/2026 : Muse Glimmer 1.5 30B (Meta, Apache 2.0) — option de TEST,
-  // le défaut de la machine reste q4km. Moteur : NInfer NVFP4 TP (artefact
-  // WaveCut v4, DFlash2 intégré). 22/12/2026 : ctx 64k -> 256k, KV mxfp8
-  // (8 bits, supporté par Muse Glimmer), 1 slot — 256k × 2 slots = ~10 Go de
-  // KV, la marge VRAM (~2,9 Go libres) ne suffit pas. Rollback llama.cpp+drafter
-  // GGUF : mode glimmer-llama.
-  glimmer: {
-    mode: 'glimmer', engine: 'ninfer', match: /glimmer/i,
-    label: 'Muse Glimmer 1.5 30B · NVFP4 (NInfer TP, 256k, 1 slot)',
-    eta: 'chargement NInfer ~60 s',
-  },
-};
+const LOUIS_LLM_CHOICES = LLM_REGISTRY.pcs.louis.choices;
 
 function louisLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
@@ -3366,35 +3321,7 @@ function louisLlmChoice(v) {
 // PIÈGE : ninfer et qwen4 servent le MÊME id « qwen4-35b-a3b » → impossible de
 // les distinguer par /v1/models seul. On lit le moteur dans les en-têtes
 // (X-NInfer-Version = NInfer ; sinon llama.cpp) via servedModelInfoAt().
-const MARIE_LLM_CHOICES = {
-  ninfer: {
-    mode: 'ninfer', engine: 'ninfer', match: /^qwen4-35b-a3b$/i,
-    label: 'Qwen4 35B-A3B Q3_K_XL (NInfer, défaut)', eta: 'chargement NInfer ~90-150 s',
-  },
-  // 14/12/2026 — deux quants à 256k sous NInfer (même table ngram IQ4_NL, KV rk4v4).
-  // iq3xxs : IQ3_XXS Uncensored (16,1 Go), 6 slots, vision — 119 t/s seul, 50 t/s/slot à 6.
-  iq3xxs: {
-    mode: 'iq3xxs', engine: 'ninfer', match: /iq3xxs|iq3_xxs/i,
-    label: 'Qwen4 35B-A3B IQ3_XXS unc (NInfer, 6×256k)', eta: 'chargement NInfer ~25-40 s',
-  },
-  // q4km : UD-Q4_K_M (23,1 Go .ninfer), 3 slots max (4 = OOM), sans vision — 99,6 t/s seul.
-  q4km: {
-    mode: 'q4km', engine: 'ninfer', match: /q4km|q4_k_m/i,
-    label: 'Qwen4 35B-A3B UD-Q4_K_M (NInfer, 3×256k)', eta: 'chargement NInfer ~50 s',
-  },
-  qwen4: {
-    mode: 'qwen4', engine: 'llama', match: /qwen4-35b-a3b/i,
-    label: 'Qwen4 35B-A3B Q3_K_XL (llama.cpp, rollback)', eta: 'chargement llama.cpp ~60-90 s',
-  },
-  qwen: {
-    mode: 'qwen', engine: 'llama', match: /ud-q4_k_xl|qwen3[._]?8-27b-ud/i,
-    label: 'Qwen3.8 27B Q4_K_XL (vision, MTP)', eta: 'chargement llama.cpp ~60-90 s',
-  },
-  swift15: {
-    mode: 'iq4xs256k', engine: 'llama', match: /swift-1\.5|swift15/i,
-    label: 'Swift-1.5 27B IQ4_XS (vision, MTP)', eta: 'chargement llama.cpp ~60 s',
-  },
-};
+const MARIE_LLM_CHOICES = LLM_REGISTRY.pcs.marie.choices;
 
 function marieLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
@@ -3424,38 +3351,7 @@ function marieLlmChoice(v) {
 // Mesures du 10/12/2026 sur le .249 (3060 Ti 8 + 5060 Ti 16, sans P2P) :
 //   bonsai 9B : 173,3 t/s decode (MTP acceptance 0,60), chargement 12 s
 //   qwen4 IQ1_S : voir le log ~/ninfer/ninfer-qwen4-iq1-256k.log
-const SKILLORP_LLM_CHOICES = {
-  unc: {
-    mode: 'ninfer-unc', profil: '256k',
-    label: 'Qwen3.8 27B Uncensored (256k, NInfer)',
-    match: /qwen3|27b/i, eta: 'chargement NInfer ~60-90 s',
-  },
-  qwen4: {
-    mode: 'qwen4-iq1', profil: '256k',
-    label: 'Qwen4 35B-A3B IQ1_S (NInfer)',
-    match: /qwen4(?!.*iq3)/i, eta: 'chargement NInfer ~3 min',
-  },
-  qwen4unc: {
-    mode: 'qwen4-iq3xxs', profil: '256k',
-    label: 'Qwen4 35B-A3B IQ3_XXS Uncensored (NInfer)',
-    match: /iq3|xxs/i, eta: 'chargement NInfer ~3-4 min',
-  },
-  fast9b: {
-    mode: 'bonsai9b', profil: '128k',
-    label: 'Bonsai 2 9B + MTP (ultra rapide)',
-    match: /bonsai|9b/i, eta: 'chargement llama.cpp ~10-20 s',
-  },
-  // 22/12/2026 : Muse Glimmer 1.5 30B — option de TEST (défaut = Qwen3.8-Uncensored NInfer intact).
-  // llama.cpp b13578 GGUF UD-Q4_K_XL + mmproj vision + drafter DFlash2, split
-  // layer 0.20/0.80 (3060 Ti 8 Go + 5060 Ti 16 Go, sans P2P), KV q8_0 + KV
-  // drafter q4_0. 24 Go de VRAM : 256k tient en 1 slot (marge ~350 Mo sur la
-  // 3060 Ti) ; 2 slots impossibles. ~33 t/s mesurés le 22/12.
-  glimmer: {
-    mode: 'glimmer', profil: '256k',
-    label: 'Muse Glimmer 1.5 30B · llama.cpp+DFlash2 (256k, 1 slot)',
-    match: /glimmer|muse/i, eta: 'chargement llama.cpp ~2 min (lecture HDD)',
-  },
-};
+const SKILLORP_LLM_CHOICES = LLM_REGISTRY.pcs.boncoin.choices;
 
 function skillorpLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
@@ -3469,22 +3365,24 @@ function skillorpLlmChoice(v) {
 }
 
 // ─── Choix LLM par PC, exposés en LECTURE SEULE (dashboard v2 :3039) ─────────
-// Source unique : les tables *_LLM_CHOICES ci-dessus. Les consommateurs
+// Source unique : data/llm-registry.json (via LLM_REGISTRY). Les consommateurs
 // externes (dashboard v2) ne doivent PAS dupliquer ces listes — elles changent
-// souvent (nouveaux modèles). Défauts = option marquée « défaut » dans la carte
-// v1 (select) au 23/12/2026.
+// souvent (nouveaux modèles). Défauts = « default » du registre par PC.
 app.get('/api/pc-llm-choices', (req, res) => {
-  const pick = (table, def) => Object.entries(table).map(([id, c]) => ({
-    id,
-    label: c.label,
-    eta: c.eta || null,
-    isDefault: id === def,
-  }));
+  const pick = (pc) => {
+    const reg = LLM_REGISTRY.pcs[pc];
+    return Object.entries(reg.choices).map(([id, c]) => ({
+      id,
+      label: c.label,
+      eta: c.eta || null,
+      isDefault: id === reg.default,
+    }));
+  };
   res.json({
-    gabriel: pick(GABRIEL_LLM_CHOICES, 'q4km'),
-    louis: pick(LOUIS_LLM_CHOICES, 'q4km'),
-    marie: pick(MARIE_LLM_CHOICES, 'q4km'),
-    boncoin: pick(SKILLORP_LLM_CHOICES, 'qwen4unc'),
+    gabriel: pick('gabriel'),
+    louis: pick('louis'),
+    marie: pick('marie'),
+    boncoin: pick('boncoin'),
   });
 });
 

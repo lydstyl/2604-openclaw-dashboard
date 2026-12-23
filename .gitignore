@@ -11,7 +11,9 @@ __pycache__/
 venv/
 
 # Données locales, secrets et sauvegardes — jamais dans le repo public
-data/
+# (data/* et non data/ : permet la négation ci-dessous pour le registre LLM)
+data/*
+!data/llm-registry.json
 .env
 .env.*
 !.env.example

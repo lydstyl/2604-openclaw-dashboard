@@ -634,7 +634,7 @@ app.post('/api/pour-ia/pause', (req, res) => {
 // .hermes en 0700) → SSH vers le serveur lui-même (192.168.3.102) avec la clé
 // id_ed25519_marie (déjà montée dans le conteneur, sans passphrase).
 app.post('/api/pour-ia/dispatch-now', (req, res) => {
-  const ssh = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=8 -o BatchMode=yes -i /root/.ssh/id_ed25519_marie lydstyl@192.168.3.102';
+  const ssh = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=8 -o BatchMode=yes -i /opt/ssh/id_ed25519_marie lydstyl@192.168.3.102';
   try {
     const out = execSync(ssh + " 'python3 /home/lydstyl/.hermes/profiles/ron/scripts/pour-ia-dispatch.py'", { timeout: 90000 }).toString().trim();
     res.json({ ok: true, output: out, card_html: buildPourIACardBody(loadPourIA()) });
@@ -650,7 +650,7 @@ app.post('/api/pour-ia/dispatch-now', (req, res) => {
 // Read-only, sans POST de preuve. exit 0/1/2 = OK / dérive / nœud KO : les trois
 // portent un JSON valide sur stdout → on parse aussi bien le succès que l'échec.
 app.get('/api/pour-ia/doctor', (req, res) => {
-  const ssh = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=8 -o BatchMode=yes -i /root/.ssh/id_ed25519_marie lydstyl@192.168.3.102';
+  const ssh = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=8 -o BatchMode=yes -i /opt/ssh/id_ed25519_marie lydstyl@192.168.3.102';
   let stdout = '';
   try {
     stdout = execSync(ssh + " 'python3 /home/lydstyl/.hermes/scripts/pour-ia-doctor.py --json --skip-completion'", { timeout: 90000 }).toString();
@@ -1457,7 +1457,7 @@ function occPropsSubset(p) {
 const ENGINE_SSH = {
   gabriel: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 Gabriel@192.168.3.224',
   louis: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 gab@192.168.3.206',
-  marie: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 -i /root/.ssh/id_ed25519_marie gab@192.168.3.57',
+  marie: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 -i /opt/ssh/id_ed25519_marie gab@192.168.3.57',
   boncoin: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 gab@192.168.3.249',
 };
 
@@ -1500,13 +1500,14 @@ let gabrielOsBusy = false;
 function refreshGabrielTargetAsync() {
   if (gabrielOsBusy) return;
   gabrielOsBusy = true;
+  const ordered = gabrielTargetsOrdered();
   const step = (i) => {
-    if (i >= REMOTE.GABRIEL_TARGETS.length) {
+    if (i >= ordered.length) {
       GABRIEL_SEL.ts = Date.now();
       gabrielOsBusy = false;
       return;
     }
-    const t = REMOTE.GABRIEL_TARGETS[i];
+    const t = ordered[i];
     require('child_process').exec(REMOTE.sshTarget(t.user) + ' "echo ' + REMOTE.OS_MARKER + '"',
       { timeout: 9000 }, (err, stdout) => {
         if (!err && String(stdout || '').indexOf(REMOTE.OS_MARKER) !== -1) {
@@ -2564,7 +2565,7 @@ app.get('/moteurs', async (req, res) => {
 const BOOT_TARGETS = {
   gabriel: { ip: '192.168.3.224', ssh: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 gab@192.168.3.224' },
   louis:   { ip: '192.168.3.206', ssh: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 gab@192.168.3.206' },
-  marie:   { ip: '192.168.3.57',  ssh: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 -i /root/.ssh/id_ed25519_marie gab@192.168.3.57' },
+  marie:   { ip: '192.168.3.57',  ssh: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 -i /opt/ssh/id_ed25519_marie gab@192.168.3.57' },
   boncoin: { ip: '192.168.3.249', ssh: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 gab@192.168.3.249' },
 };
 const BOOT_POLL_MS = 8000;      // sonde SSH pendant le boot
@@ -2613,10 +2614,19 @@ function sshReachable(ssh) {
 // que sur SON OS : un `echo` réussi suffit à identifier l'OS. Résultat en cache
 // 60 s (2 connexions SSH seulement quand l'état change).
 const GABRIEL_SEL = { target: null, ts: 0 };
+// Fail2ban ne doit pas voir les échecs d'auth dus au dual-boot : si l'OS courant de .224
+// est connu, on sonde D'ABORD le compte qui existe sur cet OS (sinon chaque rafraîchissement
+// de 60 s génère un « Invalid user » qui finit par bannir le serveur — vu le 17/12/2026).
+function gabrielTargetsOrdered() {
+  const os = (GABRIEL_SEL.target && GABRIEL_SEL.target.os) || (pcCache.gabriel && pcCache.gabriel.os) || null;
+  if (!os) return REMOTE.GABRIEL_TARGETS;
+  return REMOTE.GABRIEL_TARGETS.filter((t) => t.os === os).concat(REMOTE.GABRIEL_TARGETS.filter((t) => t.os !== os));
+}
+
 function resolveGabrielTarget(force) {
   const now = Date.now();
   if (!force && GABRIEL_SEL.target && (now - GABRIEL_SEL.ts) < 60000) return GABRIEL_SEL.target;
-  for (const t of REMOTE.GABRIEL_TARGETS) {
+  for (const t of gabrielTargetsOrdered()) {
     try {
       const out = execSync(REMOTE.sshTarget(t.user) + ' "echo ' + REMOTE.OS_MARKER + '"', { timeout: 9000 }).toString();
       if (out.indexOf(REMOTE.OS_MARKER) !== -1) {
@@ -3254,12 +3264,22 @@ const GABRIEL_LLM_CHOICES = {
     label: 'Flash-Next 177B (Basalt)',
     eta: 'chargement du pack 77,5 GiB, ~3-4 min',
   },
+  // 23/12/2026 : Muse Glimmer 1.5 30B (Meta, Apache 2.0) — option de TEST sur
+  // le .224, même config que Louis : artefact NVFP4 WaveCut v4 (text+vision+
+  // DFlash2 intégrés, 19,3 Go) sur NInfer 2026-12-21.6, tensor-parallel 2 GPU
+  // (5060 Ti + 5080), 256k, KV mxfp8, 1 slot. Le défaut de la machine reste q4km.
+  glimmer: {
+    mode: 'glimmer', engine: 'ninfer', match: /glimmer|muse/i,
+    label: 'Muse Glimmer 1.5 30B · NVFP4 (NInfer TP, 256k, 1 slot)',
+    eta: 'chargement NInfer ~1-2 min',
+  },
 };
 
 // Normalise la valeur du select : Basalt/Flash-Next → flashnext, Q4_K_M → q4km,
 // tout le reste (valeur absente, inconnue) → q4km, le défaut de la machine.
 function gabrielLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
+  if (/glimmer|muse/.test(s)) return 'glimmer';
   if (/basalt|flash[-_ ]?next/.test(s)) return 'flashnext';
   if (/q4km|q4_k_m|q4-k-m|ninfer/.test(s)) return 'q4km';
   return 'q4km';
@@ -3273,6 +3293,9 @@ function gabrielLlmChoice(v) {
 function gabrielEngineMatches(target, engine, model) {
   const e = String(engine || '');
   const m = String(model || '');
+  // Glimmer (23/12) : id servi « muse-glimmer-1.5 » — ne contient ni q4km ni
+  // qwen4, donc les branches ci-dessous ne peuvent pas le confondre.
+  if (target === 'glimmer') return /muse-glimmer|glimmer/i.test(m);
   if (target === 'q4km') return /q4km|q4_k_m/i.test(m);
   if (target === 'qwen4') return /qwen4/i.test(m) && !/q4km|q4_k_m/i.test(m);
   // Basalt : service=basalt ; alias modèle « qwen3.8 » (le nom du pack Flash-Next).
@@ -3308,11 +3331,23 @@ const LOUIS_LLM_CHOICES = {
     // configs sert — le défaut renvoie qwen4-35b-a3b.
     match: /qwen4-35b-max|qwen4-max|q5/i, eta: 'chargement ~15-60 s',
   },
+  // 21/12/2026 : Muse Glimmer 1.5 30B (Meta, Apache 2.0) — option de TEST,
+  // le défaut de la machine reste q4km. Moteur : NInfer NVFP4 TP (artefact
+  // WaveCut v4, DFlash2 intégré). 22/12/2026 : ctx 64k -> 256k, KV mxfp8
+  // (8 bits, supporté par Muse Glimmer), 1 slot — 256k × 2 slots = ~10 Go de
+  // KV, la marge VRAM (~2,9 Go libres) ne suffit pas. Rollback llama.cpp+drafter
+  // GGUF : mode glimmer-llama.
+  glimmer: {
+    mode: 'glimmer', engine: 'ninfer', match: /glimmer/i,
+    label: 'Muse Glimmer 1.5 30B · NVFP4 (NInfer TP, 256k, 1 slot)',
+    eta: 'chargement NInfer ~60 s',
+  },
 };
 
 function louisLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
   if (/q4km|q4_k_m|q4-k-m/.test(s)) return 'q4km';
+  if (/glimmer|muse/.test(s)) return 'glimmer';
   if (/max|q5|hi|kv8/.test(s)) return 'qwen4max';
   if (/qwen4|qkxl/.test(s)) return 'qwen4';
   return 'q4km';
@@ -3410,16 +3445,48 @@ const SKILLORP_LLM_CHOICES = {
     label: 'Bonsai 2 9B + MTP (ultra rapide)',
     match: /bonsai|9b/i, eta: 'chargement llama.cpp ~10-20 s',
   },
+  // 22/12/2026 : Muse Glimmer 1.5 30B — option de TEST (défaut = Qwen3.8-Uncensored NInfer intact).
+  // llama.cpp b13578 GGUF UD-Q4_K_XL + mmproj vision + drafter DFlash2, split
+  // layer 0.20/0.80 (3060 Ti 8 Go + 5060 Ti 16 Go, sans P2P), KV q8_0 + KV
+  // drafter q4_0. 24 Go de VRAM : 256k tient en 1 slot (marge ~350 Mo sur la
+  // 3060 Ti) ; 2 slots impossibles. ~33 t/s mesurés le 22/12.
+  glimmer: {
+    mode: 'glimmer', profil: '256k',
+    label: 'Muse Glimmer 1.5 30B · llama.cpp+DFlash2 (256k, 1 slot)',
+    match: /glimmer|muse/i, eta: 'chargement llama.cpp ~2 min (lecture HDD)',
+  },
 };
 
 function skillorpLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
+  // « glimmer »/« muse » = valeur du select / id servi (alias muse-glimmer-1.5).
+  if (/glimmer|muse/.test(s)) return 'glimmer';
   // « qwen4unc » = valeur du select ; « iq3 »/« xxs » = nom de l'artefact servi.
   if (/iq3|xxs|qwen4unc/.test(s) || (/qwen4/.test(s) && /unc/.test(s))) return 'qwen4unc';
   if (/qwen4/.test(s)) return 'qwen4';
   if (/bonsai|9b|fast|rapide/.test(s)) return 'fast9b';
   return 'unc';
 }
+
+// ─── Choix LLM par PC, exposés en LECTURE SEULE (dashboard v2 :3039) ─────────
+// Source unique : les tables *_LLM_CHOICES ci-dessus. Les consommateurs
+// externes (dashboard v2) ne doivent PAS dupliquer ces listes — elles changent
+// souvent (nouveaux modèles). Défauts = option marquée « défaut » dans la carte
+// v1 (select) au 23/12/2026.
+app.get('/api/pc-llm-choices', (req, res) => {
+  const pick = (table, def) => Object.entries(table).map(([id, c]) => ({
+    id,
+    label: c.label,
+    eta: c.eta || null,
+    isDefault: id === def,
+  }));
+  res.json({
+    gabriel: pick(GABRIEL_LLM_CHOICES, 'q4km'),
+    louis: pick(LOUIS_LLM_CHOICES, 'q4km'),
+    marie: pick(MARIE_LLM_CHOICES, 'q4km'),
+    boncoin: pick(SKILLORP_LLM_CHOICES, 'qwen4unc'),
+  });
+});
 
 // Id du modèle servi sur un nœud OpenAI-compatible (null si muet).
 function servedModelAt(host, port) {
@@ -3535,7 +3602,7 @@ async function killLlmOnPc(pc) {
   }
   let ssh;
   if (pc === 'marie') {
-    ssh = "ssh -o StrictHostKeyChecking=no -i /root/.ssh/id_ed25519_marie gab@192.168.3.57";
+    ssh = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519_marie gab@192.168.3.57";
   } else if (pc === 'louis') {
     ssh = "ssh -o StrictHostKeyChecking=no gab@192.168.3.206";
   } else if (pc === 'boncoin') {
@@ -3566,7 +3633,7 @@ app.post('/api/pc-action', async (req, res) => {
     if (action === 'set_auto_kill') {
       // Just toggle a local flag file on the target
       let sshHost, sshUser, sshKey;
-      if (pc === 'marie') { sshHost = '192.168.3.57'; sshUser = 'gab'; sshKey = '/root/.ssh/id_ed25519_marie'; }
+      if (pc === 'marie') { sshHost = '192.168.3.57'; sshUser = 'gab'; sshKey = '/opt/ssh/id_ed25519_marie'; }
       else if (pc === 'louis') { sshHost = '192.168.3.206'; sshUser = 'gab'; sshKey = ''; }
       else if (pc === 'gabriel') {
         // Windows : pas de /tmp ni de flag auto-kill côté collecteur → on le dit
@@ -3850,7 +3917,11 @@ app.post('/api/pc-action', async (req, res) => {
             result: spec.label + ' en service sur :8080 (' + now + ')' });
         }
         const st = sshWaitLlmReady(sshL);
-        if (st === 'LOADING' || (st !== 'SSH_ERROR' && now)) {
+        // 21/12/2026 (fix) : READY sans /v1/models liste = chargement EN COURS
+        // (health 200 mais listing encore 503 pendant le load d'un gros modele) —
+        // repondre « starting » au lieu d'une fausse erreur « port 8080 muet ».
+        // Le « muet » ne reste que si le process est vraiment mort (DOWN sans now).
+        if (st === 'LOADING' || st === 'READY' || (st !== 'SSH_ERROR' && now)) {
           return res.json({ ok: true, state: 'starting', engine: target,
             result: 'Demarrage ' + spec.label + ' lance' + switching + ' — ' + spec.eta + ' (modele pas encore annonce)' });
         }
@@ -3862,7 +3933,7 @@ app.post('/api/pc-action', async (req, res) => {
       if (pc === 'marie') {
         const target = marieLlmChoice(engineChoice);
         const spec = MARIE_LLM_CHOICES[target];
-        const sshM = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 -i /root/.ssh/id_ed25519_marie gab@192.168.3.57';
+        const sshM = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 -i /opt/ssh/id_ed25519_marie gab@192.168.3.57';
         const cur = await servedModelInfoAt('192.168.3.57', 8080);
         if (marieServingMatches(spec, cur)) {
           return res.json({ ok: true, state: 'running', engine: target,
@@ -3952,7 +4023,7 @@ app.post('/api/pc-action', async (req, res) => {
       let sshPrefix;
       // Script dans ~/script/ — nohup pour détacher du shell SSH (sinon tué à la fermeture)
       if (pc === 'marie') {
-        sshPrefix = "ssh -o StrictHostKeyChecking=no -i /root/.ssh/id_ed25519_marie gab@192.168.3.57";
+        sshPrefix = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519_marie gab@192.168.3.57";
       } else if (pc === 'louis') {
         sshPrefix = "ssh -o StrictHostKeyChecking=no gab@192.168.3.206";
       } else if (pc === 'gabriel') {
@@ -3986,7 +4057,7 @@ app.post('/api/pc-action', async (req, res) => {
       if (pc === 'louis') {
         cmd = "ssh -o StrictHostKeyChecking=no gab@192.168.3.206 'sudo poweroff; echo OK'";
       } else if (pc === 'marie') {
-        cmd = "ssh -o StrictHostKeyChecking=no -i /root/.ssh/id_ed25519_marie gab@192.168.3.57 'sudo shutdown -h now; echo OK'";
+        cmd = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519_marie gab@192.168.3.57 'sudo shutdown -h now; echo OK'";
       } else if (pc === 'gabriel') {
         // Dual-boot : shutdown.exe sous Windows, sudo shutdown sous Pop OS.
         const gt = resolveGabrielTarget(true);

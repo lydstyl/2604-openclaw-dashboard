@@ -2,15 +2,15 @@
  "_note": "Registre des LLM hors code — source unique des 4 tables *_LLM_CHOICES du dashboard v1 (index.js). Ajouter/supprimer/modifier un LLM = éditer ce fichier puis docker restart openclaw-dash. 'match' est une regex en STRING, recompilée en /i au chargement. 'default' = id marqué isDefault par GET /api/pc-llm-choices (peut différer du fallback des fonctions *LlmChoice, ex. boncoin). Les champs optionnels : engine, profil, note.",
  "pcs": {
   "gabriel": {
-   "default": "q4km",
+   "default": "qwen4",
    "choices": {
     "q4km": {
      "mode": "q4km",
      "engine": "ninfer",
      "match": "q4km|q4_k_m",
-     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 1×256k)",
+     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 3×256k, sans vision)",
      "eta": "chargement NInfer ~50-90 s",
-     "note": "23/12/2026 : 1 slot (3 slots + vision = OOM cudaMalloc, cf. start-qwen4-q4km-ninfer.sh)."
+     "note": "23/12/2026 : artefact sans mmproj (vision:false, mesure 15/12) — le --vision ajouté le 21/12 fait planter le moteur (OOM cudaMalloc) ; retour a 3 slots sans vision = config mesuree 15/12. Moteur NInfer build 2026-12-04.3 instable au chargement le 23/12 au soir (hang/crash silencieux) — a revoir."
     },
     "qwen4": {
      "mode": "qwen4",

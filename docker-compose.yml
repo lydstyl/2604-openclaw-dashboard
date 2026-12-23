@@ -3,7 +3,12 @@ version: '3.8'
 services:
   openclaw-dash:
     cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
+    # uid 1000 (lydstyl) — lecture ~/.hermes (0700, etat watchdog + pour-ia) et cles
+    # SSH en 600, sans DAC_OVERRIDE (cap_drop ALL conserve). Pattern dashboard2.
+    # Les cles sont montees dans /opt/ssh (le /root du conteneur est inatteignable
+    # pour uid 1000) ; index.js pointe /opt/ssh.
+    user: "1000:1000"
     build: .
     container_name: openclaw-dash
     restart: unless-stopped
@@ -15,17 +20,17 @@ services:
       - ./.env:/app/.env:ro
       - /:/host:ro
       # Le dossier d'etat du watchdog doit etre ECRIT par le dashboard (bouton
-      # "+30 min" : reset idle_since). Ce mount rw plus specifique masque le
+      # "+30 min" — reset idle_since). Ce mount rw plus specifique masque le
       # :ro du / general pour ce dossier uniquement.
       - /home/lydstyl/.hermes/cron/output/pc-idle-watchdog:/host/home/lydstyl/.hermes/cron/output/pc-idle-watchdog
-      # Etat des agents GTD « Pour IA » : le dashboard ecrit les flags .paused
+      # Etat des agents GTD « Pour IA » — le dashboard ecrit les flags .paused
       # (toggle pause de la carte). Mount rw specifique, masque le :ro du / general.
       - /home/lydstyl/.hermes/state/pour-ia:/host/home/lydstyl/.hermes/state/pour-ia
-      - ~/.ssh/id_ed25519:/root/.ssh/id_ed25519:ro
-      - ~/.ssh/id_ed25519.pub:/root/.ssh/id_ed25519.pub:ro
-      - ~/.ssh/id_ed25519_marie:/root/.ssh/id_ed25519_marie:ro
-      - ~/.ssh/id_ed25519_marie.pub:/root/.ssh/id_ed25519_marie.pub:ro
-      - ~/.ssh/known_hosts:/root/.ssh/known_hosts:ro
+      - ~/.ssh/id_ed25519:/opt/ssh/id_ed25519:ro
+      - ~/.ssh/id_ed25519.pub:/opt/ssh/id_ed25519.pub:ro
+      - ~/.ssh/id_ed25519_marie:/opt/ssh/id_ed25519_marie:ro
+      - ~/.ssh/id_ed25519_marie.pub:/opt/ssh/id_ed25519_marie.pub:ro
+      - ~/.ssh/known_hosts:/opt/ssh/known_hosts:ro
       - ./index.js:/app/index.js:ro
       - ./lib:/app/lib:ro
       - ./sortable.min.js:/app/sortable.min.js:ro

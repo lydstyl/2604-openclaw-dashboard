@@ -946,6 +946,34 @@ function getAutoOffDisabled(name) {
   return !!(st[key] && st[key].auto_off_disabled === true);
 }
 
+// ─── Auto-kill RAM : état de la checkbox « Auto-kill RAM > 90 % » ──────
+// Vérité terrain = flag /tmp/<pc>-dashboard/auto_kill_disabled SUR le PC
+// (absent = ACTIVÉ — défaut demandé Gabriel 23/12/2026 : laisser de la RAM,
+// un PC qui freeze coûte plus qu'un LLM tué). Le script metrics remonte
+// auto_kill=0/1 ; ce fichier JSON ne sert que de repli UI quand le collecteur
+// ne remonte rien (PC injoignable, script pas encore à jour, Windows).
+const AUTOKILL_STATE_FILE = path.join(__dirname, 'data', 'auto-kill.json');
+
+function loadAutoKillStates() {
+  try { return JSON.parse(fs.readFileSync(AUTOKILL_STATE_FILE, 'utf8')); } catch { return {}; }
+}
+
+function saveAutoKillState(name, enabled) {
+  try {
+    const s = loadAutoKillStates();
+    s[name] = enabled === true;
+    fs.writeFileSync(AUTOKILL_STATE_FILE, JSON.stringify(s, null, 2));
+  } catch (e) { console.error('auto-kill: écriture état impossible :', e.message); }
+}
+
+// auto_kill_enabled pour /api/pc-* : le champ brut du script metrics d'abord
+// (survit aux reboots), repli sur le dernier état persisté (défaut : activé).
+function autoKillEnabledView(name, d) {
+  const raw = d && d.auto_kill;
+  if (raw !== undefined && raw !== null && raw !== '') return String(raw) === '1';
+  return loadAutoKillStates()[name] !== false;
+}
+
 // ─── Réponse /api/pc-* : marque les données figées ───────────────────
 // Le cache survit à la mort du backend. On expose _stale / _age_s pour que le front
 // n'affiche jamais un vieux relevé comme s'il était live.
@@ -956,6 +984,9 @@ function pcPayload(name) {
   const ageS = ts ? Math.round((Date.now() - ts) / 1000) : null;
   const fresh = pcCache[name + 'Ok'] === true;
   return Object.assign({}, d, {
+    // Checkbox « Auto-kill RAM > 90 % » : vérité du PC (script metrics) d'abord,
+    // repli état persisté ensuite — jamais le flag local au serveur (mauvais host).
+    auto_kill_enabled: autoKillEnabledView(name, d),
     auto_shutdown: getAutoShutdown(name),
     // Tâches réellement en cours sur ce PC (locks Pour IA vivantes, session dsh,
     // inférence) — vue prête à afficher, indépendante du watchdog (demande
@@ -3291,6 +3322,31 @@ app.get('/api/pc-harness-sync/:pc', (req, res) => {
   res.json(harnessSyncPublic(harnessSyncJobs[req.params.pc]));
 });
 
+// ─── P4 rattrapage : etat desire PRET-A-APPLIQUER pour un PC (pull) ──────────
+// Un PC eteint pendant une propagation rattrape son retard au rallumage : son
+// timer (systemd user 30 min + boot / Planificateur Win) appelle cet endpoint
+// via nginx :8085 (tailscale 100.71.25.91:8085 ou LAN). LECTURE SEULE : le
+// propagateur --emit-pull calcule l'etat desire + hash, n'ecrit rien.
+// Meme mecanique que pc-harness-sync : SSH vers l'hote (le conteneur n'a pas
+// de python3 ni des cles SSH des harnais).
+app.get('/api/harness-sync/pull/:pc', async (req, res) => {
+  const pc = req.params.pc;
+  if (!HARNESS_SYNC_PCS.has(pc)) {
+    return res.status(400).json({ ok: false, error: 'PC inconnu pour le pull harnais' });
+  }
+  const r = await runCmdAsync(
+    HARNESS_SYNC_HOST_CMD + ' ' + JSON.stringify('cd ' + HARNESS_SYNC_DIR + ' && python3 sync-harness.py --emit-pull ' + pc),
+    240000);
+  if (r.err) {
+    return res.status(502).json({ ok: false, error: ('emit-pull echoue : ' + (r.stderr || r.err.message)).slice(0, 300) });
+  }
+  try {
+    res.json(JSON.parse(r.stdout));
+  } catch {
+    res.status(502).json({ ok: false, error: 'reponse emit-pull illisible' });
+  }
+});
+
 // ─── Arrêt soft : chemins qui marchent dans le conteneur Docker ET en local.
 // Dans le conteneur, le disque hote est monte en lecture seule sur /host,
 // et l'API GTD (portee par le hote, port 3001) est joignable via le gateway bridge.
@@ -3380,7 +3436,10 @@ function gabrielLlmChoice(v) {
   if (/glimmer|muse/.test(s)) return 'glimmer';
   if (/basalt|flash[-_ ]?next/.test(s)) return 'flashnext';
   if (/q4km|q4_k_m|q4-k-m|ninfer/.test(s)) return 'q4km';
-  return 'q4km';
+  // « qwen4 » = le rollback llama.cpp (Q3_K_XL). Sans cette ligne il tombait
+  // dans le repli q4km : le rollback était INATTEIGNABLE depuis le dashboard.
+  if (/qwen4/.test(s)) return 'qwen4';
+  return LLM_REGISTRY.pcs.gabriel.default || 'q4km';
 }
 
 // Le moteur qui sert réellement sur :8080 correspond-il au LLM demandé ?
@@ -3661,13 +3720,27 @@ app.post('/api/pc-action', async (req, res) => {
       // Le dossier du flag doit correspondre à celui vérifié par le script metrics
       // tournant sur le PC : SkillORP utilise /tmp/skillorp-dashboard (pas « boncoin-dashboard »).
       const actionDir = pc === 'boncoin' ? 'skillorp-dashboard' : `${pc}-dashboard`;
+      // Sémantique inversée le 23/12/2026 (défaut Gabriel : auto-kill ACTIVÉ sur
+      // tous les PC) : désactiver pose auto_kill_disabled, réactiver le retire.
+      // L'ancien flag auto_kill_enabled est nettoyé (plus lu par personne).
+      // mkdir -p dans les deux cas : le dossier peut manquer après un reboot.
+      // ConnectTimeout : sans lui, un sshd occupé fait pendre execSync jusqu'au
+      // timeout et le catch global répond un 500 opaque (vu le 23/12/2026).
+      const sshBase = `ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 ${sshKey ? '-i ' + sshKey + ' ' : ''}${sshUser}@${sshHost}`;
       let cmd;
       if (enabled) {
-        cmd = `ssh -o StrictHostKeyChecking=no ${sshKey ? '-i ' + sshKey + ' ' : ''}${sshUser}@${sshHost} 'mkdir -p /tmp/${actionDir} && touch /tmp/${actionDir}/auto_kill_enabled'`;
+        cmd = `${sshBase} 'mkdir -p /tmp/${actionDir} && rm -f /tmp/${actionDir}/auto_kill_disabled /tmp/${actionDir}/auto_kill_enabled'`;
       } else {
-        cmd = `ssh -o StrictHostKeyChecking=no ${sshKey ? '-i ' + sshKey + ' ' : ''}${sshUser}@${sshHost} 'rm -f /tmp/${actionDir}/auto_kill_enabled'`;
+        cmd = `${sshBase} 'mkdir -p /tmp/${actionDir} && touch /tmp/${actionDir}/auto_kill_disabled'`;
       }
-      execSync(cmd, { timeout: 10000 });
+      try {
+        execSync(cmd, { timeout: 15000 });
+      } catch (e) {
+        return res.json({ ok: false, error: 'SSH injoignable sur ' + pc + ' — auto-kill non modifié (' + String(e.message || e).split('\n')[0].slice(0, 80) + ')' });
+      }
+      // Repli UI (PC injoignable au prochain relevé, Windows, script ancien) :
+      // la checkbox suit cet état tant que le script metrics ne remonte rien.
+      saveAutoKillState(pc, enabled === true);
       return res.json({ ok: true, enabled: enabled });
     }
     

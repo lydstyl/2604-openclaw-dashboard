@@ -1455,10 +1455,10 @@ function occPropsSubset(p) {
 // processus (lecture seule) n'est que le dernier recours quand le port se tait
 // (Strata met plusieurs minutes à charger 262k de contexte).
 const ENGINE_SSH = {
-  gabriel: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 Gabriel@192.168.3.224',
-  louis: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 gab@192.168.3.206',
+  gabriel: 'ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 -o ConnectTimeout=5 Gabriel@192.168.3.224',
+  louis: 'ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 -o ConnectTimeout=5 gab@192.168.3.206',
   marie: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 -i /opt/ssh/id_ed25519_marie gab@192.168.3.57',
-  boncoin: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 gab@192.168.3.249',
+  boncoin: 'ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 -o ConnectTimeout=5 gab@192.168.3.249',
 };
 
 // ⚠️ Même piège que ci-dessus : cette commande est passée en argument via SSH, donc le
@@ -2563,10 +2563,10 @@ app.get('/moteurs', async (req, res) => {
 //  · le LLM n est déclaré prêt que quand /health répond 200 côté machine
 //    (pgrep prouve un process, pas un modèle chargé).
 const BOOT_TARGETS = {
-  gabriel: { ip: '192.168.3.224', ssh: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 gab@192.168.3.224' },
-  louis:   { ip: '192.168.3.206', ssh: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 gab@192.168.3.206' },
+  gabriel: { ip: '192.168.3.224', ssh: 'ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 -o ConnectTimeout=6 gab@192.168.3.224' },
+  louis:   { ip: '192.168.3.206', ssh: 'ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 -o ConnectTimeout=6 gab@192.168.3.206' },
   marie:   { ip: '192.168.3.57',  ssh: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 -i /opt/ssh/id_ed25519_marie gab@192.168.3.57' },
-  boncoin: { ip: '192.168.3.249', ssh: 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 gab@192.168.3.249' },
+  boncoin: { ip: '192.168.3.249', ssh: 'ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 -o ConnectTimeout=6 gab@192.168.3.249' },
 };
 const BOOT_POLL_MS = 8000;      // sonde SSH pendant le boot
 const BOOT_WAIT_MS = 300000;    // 5 min : BIOS + OS (le .224 peut afficher GRUB)
@@ -3502,11 +3502,11 @@ async function killLlmOnPc(pc) {
   if (pc === 'marie') {
     ssh = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519_marie gab@192.168.3.57";
   } else if (pc === 'louis') {
-    ssh = "ssh -o StrictHostKeyChecking=no gab@192.168.3.206";
+    ssh = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 gab@192.168.3.206";
   } else if (pc === 'boncoin') {
-    ssh = "ssh -o StrictHostKeyChecking=no gab@192.168.3.249";
+    ssh = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 gab@192.168.3.249";
   } else {
-    ssh = "ssh -o StrictHostKeyChecking=no gab@192.168.3.224";
+    ssh = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 gab@192.168.3.224";
   }
   // Arrêt + confirmation. Les deux moteurs (ninfer-serve / llama-server) sont ciblés :
   // `pkill llama-server` seul laissait NInfer tourner en annonçant « OK ».
@@ -3532,7 +3532,7 @@ app.post('/api/pc-action', async (req, res) => {
       // Just toggle a local flag file on the target
       let sshHost, sshUser, sshKey;
       if (pc === 'marie') { sshHost = '192.168.3.57'; sshUser = 'gab'; sshKey = '/opt/ssh/id_ed25519_marie'; }
-      else if (pc === 'louis') { sshHost = '192.168.3.206'; sshUser = 'gab'; sshKey = ''; }
+      else if (pc === 'louis') { sshHost = '192.168.3.206'; sshUser = 'gab'; sshKey = '/opt/ssh/id_ed25519'; }
       else if (pc === 'gabriel') {
         // Windows : pas de /tmp ni de flag auto-kill côté collecteur → on le dit
         // clairement au lieu d'exécuter une commande POSIX qui échoue.
@@ -3540,16 +3540,19 @@ app.post('/api/pc-action', async (req, res) => {
         if (gt && gt.os === 'windows') {
           return res.json({ ok: false, error: 'Auto-kill non disponible sous Windows (flag /tmp non supporté) — utiliser le kill manuel' });
         }
-        sshHost = '192.168.3.224'; sshUser = 'gab'; sshKey = '';
+        sshHost = '192.168.3.224'; sshUser = 'gab'; sshKey = '/opt/ssh/id_ed25519';
       }
-      else if (pc === 'boncoin') { sshHost = '192.168.3.249'; sshUser = 'gab'; sshKey = ''; }
+      else if (pc === 'boncoin') { sshHost = '192.168.3.249'; sshUser = 'gab'; sshKey = '/opt/ssh/id_ed25519'; }
       else return res.status(400).json({ ok: false, error: 'PC inconnu' });
 
+      // Le dossier du flag doit correspondre à celui vérifié par le script metrics
+      // tournant sur le PC : SkillORP utilise /tmp/skillorp-dashboard (pas « boncoin-dashboard »).
+      const actionDir = pc === 'boncoin' ? 'skillorp-dashboard' : `${pc}-dashboard`;
       let cmd;
       if (enabled) {
-        cmd = `ssh -o StrictHostKeyChecking=no ${sshKey ? '-i ' + sshKey + ' ' : ''}${sshUser}@${sshHost} 'mkdir -p /tmp/${pc}-dashboard && touch /tmp/${pc}-dashboard/auto_kill_enabled'`;
+        cmd = `ssh -o StrictHostKeyChecking=no ${sshKey ? '-i ' + sshKey + ' ' : ''}${sshUser}@${sshHost} 'mkdir -p /tmp/${actionDir} && touch /tmp/${actionDir}/auto_kill_enabled'`;
       } else {
-        cmd = `ssh -o StrictHostKeyChecking=no ${sshKey ? '-i ' + sshKey + ' ' : ''}${sshUser}@${sshHost} 'rm -f /tmp/${pc}-dashboard/auto_kill_enabled'`;
+        cmd = `ssh -o StrictHostKeyChecking=no ${sshKey ? '-i ' + sshKey + ' ' : ''}${sshUser}@${sshHost} 'rm -f /tmp/${actionDir}/auto_kill_enabled'`;
       }
       execSync(cmd, { timeout: 10000 });
       return res.json({ ok: true, enabled: enabled });
@@ -3776,7 +3779,7 @@ app.post('/api/pc-action', async (req, res) => {
       if (pc === 'louis') {
         const target = louisLlmChoice(engineChoice);
         const spec = LOUIS_LLM_CHOICES[target];
-        const sshL = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 gab@192.168.3.206';
+        const sshL = 'ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 -o ConnectTimeout=6 gab@192.168.3.206';
         const cur = await servedModelAt('192.168.3.206', 8080);
         if (cur && spec.match.test(cur)) {
           return res.json({ ok: true, state: 'running', engine: target,
@@ -3884,7 +3887,7 @@ app.post('/api/pc-action', async (req, res) => {
       if (pc === 'boncoin') {
         const target = skillorpLlmChoice(engineChoice);
         const spec = SKILLORP_LLM_CHOICES[target];
-        const sshS = 'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=6 gab@192.168.3.249';
+        const sshS = 'ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 -o ConnectTimeout=6 gab@192.168.3.249';
         const short = (m) => String(m || '').split('/').pop();
         const cur = await servedModelAt('192.168.3.249', 8080);
         if (cur && spec.match.test(cur)) {
@@ -3923,11 +3926,11 @@ app.post('/api/pc-action', async (req, res) => {
       if (pc === 'marie') {
         sshPrefix = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519_marie gab@192.168.3.57";
       } else if (pc === 'louis') {
-        sshPrefix = "ssh -o StrictHostKeyChecking=no gab@192.168.3.206";
+        sshPrefix = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 gab@192.168.3.206";
       } else if (pc === 'gabriel') {
-        sshPrefix = "ssh -o StrictHostKeyChecking=no gab@192.168.3.224";
+        sshPrefix = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 gab@192.168.3.224";
       } else if (pc === 'boncoin') {
-        sshPrefix = "ssh -o StrictHostKeyChecking=no gab@192.168.3.249";
+        sshPrefix = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 gab@192.168.3.249";
       } else {
         return res.status(400).json({ ok: false, error: 'PC inconnu' });
       }
@@ -3953,7 +3956,7 @@ app.post('/api/pc-action', async (req, res) => {
     if (action === 'shutdown') {
       let cmd;
       if (pc === 'louis') {
-        cmd = "ssh -o StrictHostKeyChecking=no gab@192.168.3.206 'sudo poweroff; echo OK'";
+        cmd = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 gab@192.168.3.206 'sudo poweroff; echo OK'";
       } else if (pc === 'marie') {
         cmd = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519_marie gab@192.168.3.57 'sudo shutdown -h now; echo OK'";
       } else if (pc === 'gabriel') {
@@ -3971,7 +3974,7 @@ app.post('/api/pc-action', async (req, res) => {
         }
         cmd = gt.ssh + " 'sudo shutdown -h now; echo OK'";
       } else if (pc === 'boncoin') {
-        cmd = "ssh -o StrictHostKeyChecking=no gab@192.168.3.249 'sudo -n shutdown -h now; echo OK'";
+        cmd = "ssh -o StrictHostKeyChecking=no -i /opt/ssh/id_ed25519 gab@192.168.3.249 'sudo -n shutdown -h now; echo OK'";
       } else return res.status(400).json({ ok: false, error: 'PC inconnu' });
       const result = execSync(cmd, { timeout: 30000 }).toString().trim();
       return res.json({ ok: true, result: result });

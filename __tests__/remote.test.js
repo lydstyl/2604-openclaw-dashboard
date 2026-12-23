@@ -25,6 +25,8 @@ describe('cibles SSH dual-boot', () => {
     expect(cmd).toContain('ConnectTimeout=6');
     // known_hosts est monté en lecture seule dans le conteneur : on ne l'écrit pas.
     expect(cmd).toContain('UserKnownHostsFile=/dev/null');
+    // Clé explicite obligatoire (conteneur uid 1000, pas de ~/.ssh/id_ed25519).
+    expect(cmd).toContain('-i /opt/ssh/id_ed25519');
   });
 
   it('sshArgs renvoie un argv (pas une chaîne shell)', () => {

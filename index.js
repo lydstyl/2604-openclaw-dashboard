@@ -3,7 +3,7 @@ const express = require('express');
 const axios   = require('axios');
 const os      = require('os');
 const fs      = require('fs');
-const { execSync } = require('child_process');
+const { execSync, execFile } = require('child_process');
 const path    = require('path');
 
 // ─── Logique pure (lib/) — l'I/O (fs, axios, execSync) reste ici ─────────
@@ -3176,6 +3176,119 @@ app.post('/api/pc-shut', (req, res) => {
 
 app.get('/api/pc-shut/:pc', (req, res) => {
   res.json(shutPublic(shutJobs[req.params.pc]));
+});
+
+// ─── Sync harnais (P3) : bouton « Sync harnais » du dashboard v2 ─────────────
+// Lance le propagateur P2 (sync-harness.py) COTE HOTE : le conteneur v1 n'a pas
+// de python3, et le propagateur a besoin des cles SSH + profils Hermes de l'hote
+// (FLEET du script = alias ssh de ~/.ssh/config hote). On passe donc par un SSH
+// vers le serveur lui-meme (lydstyl@192.168.3.102, prouve depuis le conteneur).
+// Sequence : dry-run (diffs + marqueur de scope) puis --apply meme perimetre —
+// la verification de fraicheur du script est respectee, pas de --force.
+// Job en memoire + polling du front (GET /api/pc-harness-sync/:pc), meme image
+// que boot/shut : un rechargement de page ne perd pas l'avancement.
+const HARNESS_SYNC_PCS = new Set(['server', 'marie', 'louis', 'gabriel', 'gabriel-win', 'laptop', 'boncoin']);
+const HARNESS_SYNC_DIR = '/home/lydstyl/apps/llm-harness-sync';
+const HARNESS_SYNC_HOST_CMD = 'ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=8 -i /opt/ssh/id_ed25519 lydstyl@192.168.3.102';
+const harnessSyncJobs = {};   // pc -> job en memoire
+
+function harnessSyncElapsedS(job) { return Math.round((Date.now() - job.startedAt) / 1000); }
+
+function harnessSyncStep(job, text) {
+  job.steps.push({ s: harnessSyncElapsedS(job), text: text });
+  if (job.steps.length > 12) job.steps.shift();
+}
+
+function harnessSyncPublic(job) {
+  if (!job) return { ok: true, idle: true, done: true, phase: 'idle', steps: [], results: [] };
+  return {
+    ok: !!job.ok, idle: false, pc: job.pc, phase: job.phase, done: job.done, error: job.error,
+    elapsedS: harnessSyncElapsedS(job),
+    lastStep: job.steps.length ? job.steps[job.steps.length - 1].text : '',
+    steps: job.steps,
+    results: job.results || [],
+  };
+}
+
+// execFile asynchrone (execSync bloquerait tout le server pendant le POST test
+// du propagateur — jusqu'a 120 s par cible).
+function runCmdAsync(cmd, timeoutMs) {
+  return new Promise((resolve) => {
+    execFile('sh', ['-c', cmd], { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
+      (err, stdout, stderr) => resolve({ err, stdout: String(stdout || ''), stderr: String(stderr || '') }));
+  });
+}
+
+function parseJobJson(stdout, phase) {
+  try { return JSON.parse(stdout); }
+  catch { throw new Error(phase + ' : reponse JSON illisible'); }
+}
+
+async function runHarnessSyncJob(pcKey, fleetPcs) {
+  const job = harnessSyncJobs[pcKey];
+  const failures = [];
+  try {
+    for (const fleetPc of fleetPcs) {
+      // 1. dry-run : diffs + marqueur de scope (exige par --apply, fraicheur < 10 min)
+      job.phase = 'dry-run';
+      harnessSyncStep(job, 'dry-run ' + fleetPc + ' (diffs + marqueur)');
+      const dry = await runCmdAsync(
+        HARNESS_SYNC_HOST_CMD + ' ' + JSON.stringify('cd ' + HARNESS_SYNC_DIR + ' && python3 sync-harness.py --json --pc ' + fleetPc),
+        240000);
+      if (dry.err) throw new Error('dry-run echoue : ' + (dry.stderr || dry.err.message).slice(0, 300));
+      const dryRes = parseJobJson(dry.stdout, 'dry-run');
+      const nChanged = dryRes.filter((r) => r.status === 'CHANGED').length;
+      harnessSyncStep(job, 'dry-run : ' + dryRes.length + ' cible(s), ' + nChanged + ' a changer');
+
+      // 2. apply : meme perimetre que le dry-run precedents → verification du script OK
+      job.phase = 'apply';
+      harnessSyncStep(job, 'apply ' + fleetPc + ' (push SSH + POST de preuve)');
+      const ap = await runCmdAsync(
+        HARNESS_SYNC_HOST_CMD + ' ' + JSON.stringify('cd ' + HARNESS_SYNC_DIR + ' && python3 sync-harness.py --json --apply --pc ' + fleetPc),
+        600000);
+      if (ap.err) throw new Error('apply echoue : ' + (ap.stderr || ap.err.message).slice(0, 300));
+      const res = parseJobJson(ap.stdout, 'apply');
+      job.results = (job.results || []).concat(res);
+      for (const r of res) {
+        const line = r.pc + '/' + r.harness + ' : ' + r.status + (r.msg ? ' (' + r.msg + ')' : '');
+        harnessSyncStep(job, line);
+        if (r.status === 'FAILED' || r.status === 'ERROR' || r.status === 'ROLLED_BACK') failures.push(line);
+      }
+    }
+    if (failures.length) throw new Error(failures.length + ' cible(s) en echec : ' + failures.join(' | '));
+    job.ok = true;
+    job.phase = 'done';
+    harnessSyncStep(job, 'sync harnais termine');
+  } catch (e) {
+    job.ok = false;
+    job.phase = 'error';
+    job.error = e.message;
+    harnessSyncStep(job, 'Echec : ' + e.message);
+  } finally {
+    job.done = true;
+  }
+}
+
+app.post('/api/pc-harness-sync', (req, res) => {
+  const pc = (req.body || {}).pc || 'all';
+  // « serveur » (id v2 de la carte serveur) alias de « server » (id fleet du propagateur)
+  const fleetPc = pc === 'serveur' ? 'server' : pc;
+  const fleetPcs = pc === 'all' ? [...HARNESS_SYNC_PCS] : [fleetPc];
+  if (pc !== 'all' && !HARNESS_SYNC_PCS.has(fleetPc)) {
+    return res.status(400).json({ ok: false, error: 'PC inconnu pour le sync harnais' });
+  }
+  const running = harnessSyncJobs[pc];
+  if (running && !running.done) return res.json({ ok: true, already: true, job: harnessSyncPublic(running) });
+  harnessSyncJobs[pc] = { pc: pc, startedAt: Date.now(), done: false, ok: null, phase: 'dry-run', error: null, steps: [], results: [] };
+  runHarnessSyncJob(pc, fleetPcs).catch((e) => {
+    harnessSyncJobs[pc].done = true; harnessSyncJobs[pc].ok = false;
+    harnessSyncJobs[pc].phase = 'error'; harnessSyncJobs[pc].error = e.message;
+  });
+  res.json({ ok: true, started: true, job: harnessSyncPublic(harnessSyncJobs[pc]) });
+});
+
+app.get('/api/pc-harness-sync/:pc', (req, res) => {
+  res.json(harnessSyncPublic(harnessSyncJobs[req.params.pc]));
 });
 
 // ─── Arrêt soft : chemins qui marchent dans le conteneur Docker ET en local.

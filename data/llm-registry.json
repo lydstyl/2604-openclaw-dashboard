@@ -8,23 +8,28 @@
      "mode": "q4km",
      "engine": "ninfer",
      "match": "q4km|q4_k_m",
-     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 3×256k, sans vision)",
+     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 2×256k + vision)",
      "eta": "chargement NInfer ~50-90 s",
-     "note": "23/12/2026 : artefact sans mmproj (vision:false, mesure 15/12) — le --vision ajouté le 21/12 fait planter le moteur (OOM cudaMalloc) ; retour a 3 slots sans vision = config mesuree 15/12. Moteur NInfer build 2026-12-04.3 instable au chargement le 23/12 au soir (hang/crash silencieux) — a revoir."
+     "note": "25/12/2026 : passage à 2 slots x 256k + --vision (le tower vision 0,631 GiB est DANS l'artefact ; NInfer refuse overlay/cpu pour Qwen4, il doit être résident). 3 slots + vision = OOM cudaMalloc (mesuré sur Marie). ATTENTION .224 : ninfer-serve meurt en SIGTERM (rc=143) pendant 'loading weights' quel que soit le flag (avec et sans --vision) — instabilité du nœud, pas de la vision.",
+     "vision": true,
+     "slots": 2,
+     "ctx": "256k"
     },
     "qwen4": {
      "mode": "qwen4",
      "engine": "llama",
      "match": "^qwen4-35b-a3b$",
      "label": "Qwen4 35B-A3B Q3_K_XL (llama.cpp, rollback)",
-     "eta": "chargement llama.cpp 2 GPU, ~1-2 min"
+     "eta": "chargement llama.cpp 2 GPU, ~1-2 min",
+     "vision": true
     },
     "flashnext": {
      "mode": "basalt",
      "engine": "basalt",
      "match": "qwen3[._]?8|flash",
      "label": "Flash-Next 177B (Basalt)",
-     "eta": "chargement du pack 77,5 GiB, ~3-4 min"
+     "eta": "chargement du pack 77,5 GiB, ~3-4 min",
+     "vision": true
     },
     "glimmer": {
      "mode": "glimmer",
@@ -32,7 +37,10 @@
      "match": "glimmer|muse",
      "label": "Muse Glimmer 1.5 30B · NVFP4 (NInfer TP, 256k, 1 slot)",
      "eta": "chargement NInfer ~1-2 min",
-     "note": "23/12/2026 : Muse Glimmer 1.5 30B (Meta, Apache 2.0) — option de TEST sur le .224, même config que Louis : artefact NVFP4 WaveCut v4 (text+vision+DFlash2 intégrés, 19,3 Go) sur NInfer 2026-12-21.6, tensor-parallel 2 GPU (5060 Ti + 5080), 256k, KV mxfp8, 1 slot. Le défaut de la machine reste q4km."
+     "note": "23/12/2026 : Muse Glimmer 1.5 30B (Meta, Apache 2.0) — option de TEST sur le .224, même config que Louis : artefact NVFP4 WaveCut v4 (text+vision+DFlash2 intégrés, 19,3 Go) sur NInfer 2026-12-21.6, tensor-parallel 2 GPU (5060 Ti + 5080), 256k, KV mxfp8, 1 slot. Le défaut de la machine reste q4km.",
+     "vision": false,
+     "ctx": "256k",
+     "slots": 1
     }
    }
   },
@@ -43,23 +51,28 @@
      "mode": "q4km",
      "engine": "ninfer",
      "match": "q4km|q4_k_m",
-     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 3×256k)",
+     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 2×256k + vision)",
      "eta": "chargement NInfer ~50 s",
-     "note": "14/12/2026 : UD-Q4_K_M NInfer (3 slots x 256k) devient le DÉFAUT sur Louis, même config que Marie (2x RTX 5060 Ti 16 Go) : 99,6 t/s seul, 67 t/s/slot à 3."
+     "note": "14/12/2026 : UD-Q4_K_M NInfer (3 slots x 256k) devient le DÉFAUT sur Louis, même config que Marie (2x RTX 5060 Ti 16 Go) : 99,6 t/s seul, 67 t/s/slot à 3. 25/12/2026 : lanceur passé à 2 slots + --vision (pas encore mesuré, PC en rade GPU0 Xid 79).",
+     "vision": true,
+     "slots": 2,
+     "ctx": "256k"
     },
     "qwen4": {
      "mode": "qwen4",
      "match": "^qwen4-35b-a3b$",
      "label": "Qwen4 35B · UD-Q4_K_XL (NInfer, 256k)",
      "eta": "chargement NInfer ~65 s",
-     "note": "Id exact servi par le lanceur qwen4 (le q4km a son propre id, -q4km)."
+     "note": "Id exact servi par le lanceur qwen4 (le q4km a son propre id, -q4km).",
+     "vision": null
     },
     "qwen4max": {
      "mode": "qwen4-max",
      "match": "qwen4-35b-max|qwen4-max|q5",
      "label": "Qwen4 35B · KV 8 bits (llama.cpp, 256k)",
      "eta": "chargement ~15-60 s",
-     "note": "Alias DISTINCT (qwen4-35b-max) : sans ça impossible de savoir laquelle des deux configs sert — le défaut renvoie qwen4-35b-a3b."
+     "note": "Alias DISTINCT (qwen4-35b-max) : sans ça impossible de savoir laquelle des deux configs sert — le défaut renvoie qwen4-35b-a3b.",
+     "vision": true
     },
     "glimmer": {
      "mode": "glimmer",
@@ -67,7 +80,10 @@
      "match": "glimmer",
      "label": "Muse Glimmer 1.5 30B · NVFP4 (NInfer TP, 256k, 1 slot)",
      "eta": "chargement NInfer ~60 s",
-     "note": "21/12/2026 : option de TEST, le défaut reste q4km. Moteur : NInfer NVFP4 TP (artefact WaveCut v4, DFlash2 intégré). 22/12/2026 : ctx 64k -> 256k, KV mxfp8 (8 bits), 1 slot — 256k x 2 slots = ~10 Go de KV, la marge VRAM (~2,9 Go libres) ne suffit pas. Rollback llama.cpp+drafter GGUF : mode glimmer-llama."
+     "note": "21/12/2026 : option de TEST, le défaut reste q4km. Moteur : NInfer NVFP4 TP (artefact WaveCut v4, DFlash2 intégré). 22/12/2026 : ctx 64k -> 256k, KV mxfp8 (8 bits), 1 slot — 256k x 2 slots = ~10 Go de KV, la marge VRAM (~2,9 Go libres) ne suffit pas. Rollback llama.cpp+drafter GGUF : mode glimmer-llama.",
+     "vision": null,
+     "ctx": "256k",
+     "slots": 1
     }
    }
   },
@@ -79,7 +95,8 @@
      "engine": "ninfer",
      "match": "^qwen4-35b-a3b$",
      "label": "Qwen4 35B-A3B Q3_K_XL (NInfer, défaut)",
-     "eta": "chargement NInfer ~90-150 s"
+     "eta": "chargement NInfer ~90-150 s",
+     "vision": true
     },
     "iq3xxs": {
      "mode": "iq3xxs",
@@ -87,79 +104,93 @@
      "match": "iq3xxs|iq3_xxs",
      "label": "Qwen4 35B-A3B IQ3_XXS unc (NInfer, 6×256k)",
      "eta": "chargement NInfer ~25-40 s",
-     "note": "14/12/2026 — deux quants à 256k sous NInfer (même table ngram IQ4_NL, KV rk4v4). IQ3_XXS Uncensored (16,1 Go), 6 slots, vision — 119 t/s seul, 50 t/s/slot à 6."
+     "note": "14/12/2026 — deux quants à 256k sous NInfer (même table ngram IQ4_NL, KV rk4v4). IQ3_XXS Uncensored (16,1 Go), 6 slots, vision — 119 t/s seul, 50 t/s/slot à 6.",
+     "vision": true,
+     "slots": 6,
+     "ctx": "256k"
     },
     "q4km": {
      "mode": "q4km",
      "engine": "ninfer",
      "match": "q4km|q4_k_m",
-     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 3×256k)",
+     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 2×256k + vision)",
      "eta": "chargement NInfer ~50 s",
-     "note": "UD-Q4_K_M (23,1 Go .ninfer), 3 slots max (4 = OOM), sans vision — 99,6 t/s seul."
+     "note": "25/12/2026 : 2 slots x 256k + --vision — mesuré : 14974+14762 MiB VRAM, image lue exacte en 1,9 s, 99,8 t/s decode. 3 slots + vision = OOM (cudaMalloc, preparing CUDA graphs). Le tower vision (0,631 GiB, qwen3_5_moe_vision depth 27) est dans l'artefact ; NInfer refuse overlay/cpu pour Qwen4.",
+     "vision": true,
+     "slots": 2,
+     "ctx": "256k"
     },
     "qwen4": {
      "mode": "qwen4",
      "engine": "llama",
      "match": "qwen4-35b-a3b",
      "label": "Qwen4 35B-A3B Q3_K_XL (llama.cpp, rollback)",
-     "eta": "chargement llama.cpp ~60-90 s"
+     "eta": "chargement llama.cpp ~60-90 s",
+     "vision": true
     },
     "qwen": {
      "mode": "qwen",
      "engine": "llama",
      "match": "ud-q4_k_xl|qwen3[._]?8-27b-ud",
      "label": "Qwen3.8 27B Q4_K_XL (vision, MTP)",
-     "eta": "chargement llama.cpp ~60-90 s"
+     "eta": "chargement llama.cpp ~60-90 s",
+     "vision": true
     },
     "swift15": {
      "mode": "iq4xs256k",
      "engine": "llama",
      "match": "swift-1\\.5|swift15",
      "label": "Swift-1.5 27B IQ4_XS (vision, MTP)",
-     "eta": "chargement llama.cpp ~60 s"
+     "eta": "chargement llama.cpp ~60 s",
+     "vision": true
     }
    }
   },
   "boncoin": {
-   "default": "qwen4unc",
+   "default": "glimmer",
    "choices": {
-    "unc": {
-     "mode": "ninfer-unc",
-     "profil": "256k",
-     "match": "qwen3|27b",
-     "label": "Qwen3.8 27B Uncensored (256k, NInfer)",
-     "eta": "chargement NInfer ~60-90 s"
-    },
-    "qwen4": {
-     "mode": "qwen4-iq1",
-     "profil": "256k",
-     "match": "qwen4(?!.*iq3)",
-     "label": "Qwen4 35B-A3B IQ1_S (NInfer)",
-     "eta": "chargement NInfer ~3 min",
-     "note": "UD-IQ1_S (10,85 Go) via NInfer-ALL + table n-grammes IQ4_NL (11,5 Go) EN RAM, 256k, KV rk4v4. 131 t/s decode, 3 337 t/s prefill (10/12/2026). MTP testé et rejeté : 3,3 t/s en pipeline, 15,7 en single."
-    },
     "qwen4unc": {
      "mode": "qwen4-iq3xxs",
      "profil": "256k",
      "match": "iq3|xxs",
-     "label": "Qwen4 35B-A3B IQ3_XXS Uncensored (NInfer)",
-     "eta": "chargement NInfer ~3-4 min"
+     "label": "Qwen4 35B-A3B IQ3_XXS uncensored (NInfer)",
+     "eta": "chargement NInfer ~3-4 min",
+     "vision": false,
+     "ctx": "256k",
+     "slots": 2
     },
     "fast9b": {
      "mode": "bonsai9b",
      "profil": "128k",
      "match": "bonsai|9b",
-     "label": "Bonsai 2 9B + MTP (ultra rapide)",
+     "label": "Bonsai 2 9B + MTP (llama.cpp prism)",
      "eta": "chargement llama.cpp ~10-20 s",
-     "note": "Ternary-Bonsai-2-9B PQ2_0 + MTP intégrée, llama.cpp prism fork, 128k — 173 t/s mesurés le 10/12/2026."
+     "note": "Ternary-Bonsai-2-9B PQ2_0 + MTP intégrée, llama.cpp prism fork, 128k — 173 t/s mesurés le 10/12/2026.",
+     "vision": false,
+     "ctx": "128k",
+     "slots": 1
     },
     "glimmer": {
      "mode": "glimmer",
      "profil": "256k",
      "match": "glimmer|muse",
-     "label": "Muse Glimmer 1.5 30B · llama.cpp+DFlash2 (256k, 1 slot)",
-     "eta": "chargement llama.cpp ~2 min (lecture HDD)",
-     "note": "22/12/2026 : option de TEST (défaut = Qwen3.8-Uncensored NInfer intact). llama.cpp b13578 GGUF UD-Q4_K_XL + mmproj vision + drafter DFlash2, split layer 0.20/0.80 (3060 Ti 8 Go + 5060 Ti 16 Go, sans P2P), KV q8_0 + KV drafter q4_0. 24 Go de VRAM : 256k tient en 1 slot (marge ~350 Mo sur la 3060 Ti) ; 2 slots impossibles. ~33 t/s mesurés le 22/12."
+     "label": "Muse Glimmer 1.5 30B UD-Q4_K_XL + DFlash2",
+     "eta": "chargement llama.cpp ~60 s",
+     "note": "27/12/2026 : DÉFAIT SkillORP (Gabriel) — llama.cpp b13578 GGUF UD-Q4_K_XL + mmproj vision + drafter DFlash2, split layer 0.20/0.80, KV q8_0, 256k en 1 slot (VRAM 7,8/8 + 14/16 Go). Mesuré 27/12 : chargement ~60 s, 56-67 t/s decode, 61 t/s prefill, vision OK (test image). Qwen3.8 et Qwen4 IQ1_S supprimés le 27/12.",
+     "vision": true,
+     "ctx": "256k",
+     "slots": 1
+    },
+    "qwen4q3": {
+     "mode": "qwen4",
+     "profil": "256k",
+     "match": "^qwen4-35b-a3b$",
+     "label": "Qwen4 35B-A3B UD-Q3_K_XL (llama.cpp)",
+     "ctx": "256k",
+     "slots": 1,
+     "vision": true,
+     "eta": "chargement llama.cpp ~2-3 min (engramme HDD)",
+     "note": "llama.cpp b12977, split 0.28/0.72, mmproj vision, 256k 1 slot. Mesuré 04/12 : 9,5-19,6 t/s (experts relus sur le HDD)."
     }
    }
   }

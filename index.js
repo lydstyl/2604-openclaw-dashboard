@@ -3547,6 +3547,11 @@ app.get('/api/pc-llm-choices', (req, res) => {
       id,
       label: c.label,
       eta: c.eta || null,
+      // true = vision servie par ce choix · false = texte seul · null = non vérifié
+      vision: c.vision === true ? true : c.vision === false ? false : null,
+      // Contexte par requête ("256k") et nombre de slots servis (ex : "1×256k" sur la carte).
+      ctx: typeof c.ctx === 'string' ? c.ctx : null,
+      slots: typeof c.slots === 'number' ? c.slots : null,
       isDefault: id === reg.default,
     }));
   };

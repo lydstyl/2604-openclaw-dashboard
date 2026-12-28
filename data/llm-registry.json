@@ -8,11 +8,11 @@
      "mode": "q4km",
      "engine": "ninfer",
      "match": "q4km|q4_k_m",
-     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 2×256k + vision)",
+     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 1×256k + vision)",
      "eta": "chargement NInfer ~50-90 s",
-     "note": "25/12/2026 : passage à 2 slots x 256k + --vision (le tower vision 0,631 GiB est DANS l'artefact ; NInfer refuse overlay/cpu pour Qwen4, il doit être résident). 3 slots + vision = OOM cudaMalloc (mesuré sur Marie). ATTENTION .224 : ninfer-serve meurt en SIGTERM (rc=143) pendant 'loading weights' quel que soit le flag (avec et sans --vision) — instabilité du nœud, pas de la vision.",
+     "note": "29/12/2026 : retour à 1 slot x 256k + vision. Le 2 slots + vision du 25/12 ne démarre JAMAIS sur le .224 (2x16 Go) : 22,3 GiB de poids + tour vision + 2 fenêtres KV = VRAM pleine, échec à 'preparing CUDA graphs | cublasCreate failed (3)' ou 'moe_route: cublasCreate failed' (testé aussi --no-cuda-graph, --media-cache-mib 128, --stage-layers 21,19 → cudaMalloc OOM). 1 slot + vision : 72 s de chargement, dev0 13,8/15,9 GiB, dev1 15,2/15,9 GiB. 3 slots sans vision reste possible (15,7/15,2 GiB) mais sans tour vision.",
      "vision": true,
-     "slots": 2,
+     "slots": 1,
      "ctx": "256k"
     },
     "qwen4": {
@@ -153,11 +153,12 @@
      "mode": "qwen4-iq3xxs",
      "profil": "256k",
      "match": "iq3|xxs",
-     "label": "Qwen4 35B-A3B IQ3_XXS uncensored (NInfer)",
-     "eta": "chargement NInfer ~3-4 min",
-     "vision": false,
+     "label": "Qwen4 35B-A3B IQ3_XXS uncensored (NInfer, 1×256k + vision)",
+     "eta": "chargement NInfer ~3-4 min (HDD)",
+     "note": "29/12/2026 : VISION ACTIVE — l'artefact contient la tour (qwen3_5_moe_vision depth 27) mais NInfer la laisse éteinte sans --vision ; tour résidente (~0,63 GiB). Défaut lanceur = 1 slot 256k + --vision : chargement 205 s, VRAM 6621/8192 + 13467/16311 MiB (1,19 GiB libres), image lue en 1,5 s (123,9 t/s), aiguille OK à 82 853 tokens (prefill 3384 t/s, decode 114,2 t/s). 2 slots + vision = OOM. Table n-grammes en RAM = 98 % RAM → auto-kill RAM (seuil 90 %) tuait le mode ; le lanceur pose /tmp/skillorp-dashboard/auto_kill_disabled.",
+     "vision": true,
      "ctx": "256k",
-     "slots": 2
+     "slots": 1
     },
     "fast9b": {
      "mode": "bonsai9b",

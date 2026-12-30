@@ -3435,6 +3435,8 @@ function gabrielLlmChoice(v) {
   const s = String(v == null ? '' : v).trim().toLowerCase();
   if (/glimmer|muse/.test(s)) return 'glimmer';
   if (/basalt|flash[-_ ]?next/.test(s)) return 'flashnext';
+  // q4km1 (30/12/2026) : AVANT le test q4km, qui l'attrape sinon (il contient « q4km »).
+  if (/q4km1|q4km[-_ ]?1 ?slot|1 ?slot/.test(s)) return 'q4km1';
   if (/q4km|q4_k_m|q4-k-m|ninfer/.test(s)) return 'q4km';
   // « qwen4 » = le rollback llama.cpp (Q3_K_XL). Sans cette ligne il tombait
   // dans le repli q4km : le rollback était INATTEIGNABLE depuis le dashboard.
@@ -3453,7 +3455,10 @@ function gabrielEngineMatches(target, engine, model) {
   // Glimmer (23/12) : id servi « muse-glimmer-1.5 » — ne contient ni q4km ni
   // qwen4, donc les branches ci-dessous ne peuvent pas le confondre.
   if (target === 'glimmer') return /muse-glimmer|glimmer/i.test(m);
-  if (target === 'q4km') return /q4km|q4_k_m/i.test(m);
+  // q4km1 a un alias dédié (qwen4-35b-a3b-q4km-1slot) : sans ces deux tests,
+  // le 1 slot serait pris pour le 2 slots et « déjà en service » à tort.
+  if (target === 'q4km1') return /q4km-1slot|q4km.*1 ?slot/i.test(m);
+  if (target === 'q4km') return /q4km|q4_k_m/i.test(m) && !/q4km-1slot|q4km.*1 ?slot/i.test(m);
   if (target === 'qwen4') return /qwen4/i.test(m) && !/q4km|q4_k_m/i.test(m);
   // Basalt : service=basalt ; alias modèle « qwen3.8 » (le nom du pack Flash-Next).
   return /basalt/i.test(e) || /flash/i.test(m) || /qwen3[._]?8/i.test(m);
@@ -3914,7 +3919,7 @@ app.post('/api/pc-action', async (req, res) => {
         if (gt.os === 'windows') {
           // Le Q4_K_M NInfer n'existe que sous Pop OS (.224) : un repli silencieux
           // sur Basalt lancerait un autre modèle que celui demandé.
-          if (target === 'q4km') {
+          if (target === 'q4km' || target === 'q4km1') {
             return res.json({ ok: false, error: 'Qwen4 Q4_K_M (NInfer) est installe sous Pop OS sur le .224 — le lancement Windows n existe pas. Demarre Pop OS ou choisis Qwen4/Flash-Next (Windows).' });
           }
           // Les DEUX LLM existent aussi sous Windows (raccourcis du Bureau, relevés le

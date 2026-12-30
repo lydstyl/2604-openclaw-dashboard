@@ -8,9 +8,20 @@
      "mode": "q4km",
      "engine": "ninfer",
      "match": "q4km|q4_k_m",
-     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 1×256k + vision)",
+     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 2×256k + vision)",
      "eta": "chargement NInfer ~50-90 s",
-     "note": "29/12/2026 : retour à 1 slot x 256k + vision. Le 2 slots + vision du 25/12 ne démarre JAMAIS sur le .224 (2x16 Go) : 22,3 GiB de poids + tour vision + 2 fenêtres KV = VRAM pleine, échec à 'preparing CUDA graphs | cublasCreate failed (3)' ou 'moe_route: cublasCreate failed' (testé aussi --no-cuda-graph, --media-cache-mib 128, --stage-layers 21,19 → cudaMalloc OOM). 1 slot + vision : 72 s de chargement, dev0 13,8/15,9 GiB, dev1 15,2/15,9 GiB. 3 slots sans vision reste possible (15,7/15,2 GiB) mais sans tour vision.",
+     "note": "29/12/2026 : 2 slots x 256k + vision VALIDÉ sur le .224, mais seulement avec le build NInfer 2026-12-21.6 (babf34e) : la tour vision ne rentre pas sur les 16 Go (22,3 GiB de poids + 1,74 GiB d'état/carte + 1,2 GiB de bureau COSMIC/Chrome sur la 5080) et ce build la bascule seul en pinned host memory ('Vision: the tower does not fit the device ... loading again with it in pinned host memory'). Le build 2026-12-04.3 (fe59ac4) refuse (tour résidente obligatoire) → 'preparing CUDA graphs | cublasCreate failed (3)' / 'moe_route: cublasCreate failed' — ce n'était PAS un manque de VRAM (pic mesuré 11,6/12,8 GiB sur 16) mais le refus de déporter la tour. Mesures : KV 524 288 tokens rk4v4, dev0 14,7/15,9 GiB, dev1 15,5/15,9 GiB, ~124 t/s, vision OK (PNG rouge → 'red').",
+     "vision": true,
+     "slots": 2,
+     "ctx": "256k"
+    },
+    "q4km1": {
+     "mode": "q4km1",
+     "engine": "ninfer",
+     "match": "q4km-1slot|q4km.*1 ?slot",
+     "label": "Qwen4 35B-A3B UD-Q4_K_M (NInfer, 256k, 1 slot + vision)",
+     "eta": "chargement NInfer ~50-90 s",
+     "note": "30/12/2026 : repli VRAM du q4km 2x256k — même modèle, alias dédié qwen4-35b-a3b-q4km-1slot, 1 slot x 256k (KV 262144, ~1,4 GiB de VRAM en moins), vision comprise. Pour les cas où le bureau .224 consomme trop sur la 5080 (Bambu Studio ~780 Mio + Chrome ~460 Mio) et que le 2 slots échoue en 'requests state, KV and workspace do not fit'.",
      "vision": true,
      "slots": 1,
      "ctx": "256k"

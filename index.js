@@ -3557,6 +3557,9 @@ app.get('/api/pc-llm-choices', (req, res) => {
       // Contexte par requête ("256k") et nombre de slots servis (ex : "1×256k" sur la carte).
       ctx: typeof c.ctx === 'string' ? c.ctx : null,
       slots: typeof c.slots === 'number' ? c.slots : null,
+      // OS qui sait lancer ce choix (02/01/2027) : 'linux' | 'windows' | 'both'.
+      // Niveau choix d'abord (PC dual-boot .224), sinon OS du PC entier. null = inconnu.
+      os: c.os || (reg.os && reg.os !== 'dual' ? reg.os : null),
       isDefault: id === reg.default,
     }));
   };
